@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -38,8 +40,22 @@ func (f *fakeExec) Run(_ context.Context, dir, name string, args ...string) ([]b
 	return nil, nil, nil
 }
 
-func TestDiscoverMatchesBBProjectAndCustomRunner(t *testing.T) {
+func writeTestSkill(t *testing.T, root, name string) {
+	t.Helper()
+	d := filepath.Join(root, name)
+	if err := os.MkdirAll(d, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(d, "SKILL.md"), []byte("---\nname: "+name+"\n---\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestDiscoverMatchesBBProjectSkillsAndCustomRunner(t *testing.T) {
 	targetDir := t.TempDir()
+	skillsSrc := t.TempDir()
+	writeTestSkill(t, skillsSrc, "tdd")
+	writeTestSkill(t, skillsSrc, "cloudflare")
 	canonTarget := canonicalDir(targetDir)
 
 	ex := &fakeExec{
@@ -76,6 +92,10 @@ func TestDiscoverMatchesBBProjectAndCustomRunner(t *testing.T) {
 	}
 
 	cfg := config.Resolved{
+		Skills: config.SkillsConfig{
+			Source: skillsSrc,
+			Ignore: []string{"cloudflare"},
+		},
 		Runners: map[string]config.RunnerSpec{
 			"rex": {
 				Description: "Custom rex runner",
@@ -92,6 +112,12 @@ func TestDiscoverMatchesBBProjectAndCustomRunner(t *testing.T) {
 	if !res.Target.IsGit || res.Target.GitBranch != "main" {
 		t.Errorf("Target = %+v", res.Target)
 	}
+	if res.Skills == nil || !reflect.DeepEqual(res.Skills.Available, []string{"cloudflare", "tdd"}) {
+		t.Errorf("Skills = %+v", res.Skills)
+	}
+	if !reflect.DeepEqual(res.Skills.DefaultIgnore, []string{"cloudflare"}) {
+		t.Errorf("DefaultIgnore = %v", res.Skills.DefaultIgnore)
+	}
 
 	byID := map[string]RunnerInfo{}
 	for _, r := range res.Runners {
@@ -100,22 +126,19 @@ func TestDiscoverMatchesBBProjectAndCustomRunner(t *testing.T) {
 	if !byID["bb"].Available || byID["bb"].ProjectID != "proj_123" || len(byID["bb"].Providers) != 2 {
 		t.Errorf("bb runner = %+v", byID["bb"])
 	}
-	if !byID["zellij"].Available {
-		t.Errorf("zellij runner = %+v", byID["zellij"])
-	}
-	if byID["tmux"].Available {
-		t.Errorf("tmux runner should be unavailable")
-	}
 	if !byID["rex"].Available || byID["rex"].Kind != "custom" {
 		t.Errorf("rex runner = %+v", byID["rex"])
 	}
-	if !byID["manual"].Available {
-		t.Errorf("manual runner should always be available")
-	}
 }
 
-func TestLaunchBBSpawnsAndExtractsThreadID(t *testing.T) {
+func TestLaunchBBWorktreePreCreatesEnvMountsFilteredSkillsAndSpawns(t *testing.T) {
 	targetDir := t.TempDir()
+	worktreeDir := t.TempDir()
+	skillsSrc := t.TempDir()
+	stateDir := t.TempDir()
+	writeTestSkill(t, skillsSrc, "tdd")
+	writeTestSkill(t, skillsSrc, "higgsfield")
+
 	canonTarget := canonicalDir(targetDir)
 	handoffFile := filepath.Join(t.TempDir(), "handoff.md")
 
@@ -131,6 +154,8 @@ func TestLaunchBBSpawnsAndExtractsThreadID(t *testing.T) {
 				return []byte("main\n"), nil, nil
 			case joined == "bb project list --json":
 				return []byte(fmt.Sprintf(`[{"id":"proj_netrun","name":"netrun","sources":[{"path":%q}]}]`, canonTarget)), nil, nil
+			case strings.HasPrefix(joined, "bb environment create"):
+				return []byte(fmt.Sprintf(`{"id":"env_wt1","path":%q}`, worktreeDir)), nil, nil
 			case strings.HasPrefix(joined, "bb thread spawn"):
 				return []byte(`{"id":"thr_new99"}`), nil, nil
 			default:
@@ -139,7 +164,14 @@ func TestLaunchBBSpawnsAndExtractsThreadID(t *testing.T) {
 		},
 	}
 
-	res, err := Launch(context.Background(), ex, config.Resolved{}, LaunchRequest{
+	cfg := config.Resolved{
+		StoreDir: stateDir,
+		Skills: config.SkillsConfig{
+			Source: skillsSrc,
+		},
+	}
+
+	res, err := Launch(context.Background(), ex, cfg, LaunchRequest{
 		Runner: "bb",
 		Doc: store.Document{
 			Meta: store.Meta{
@@ -150,9 +182,10 @@ func TestLaunchBBSpawnsAndExtractsThreadID(t *testing.T) {
 			File: handoffFile,
 			Body: "# Handoff\n\nDo mantling.\n",
 		},
-		Mode:     "child",
-		Env:      "worktree",
-		Provider: "codex",
+		Mode:         "child",
+		Env:          "worktree",
+		Provider:     "codex",
+		IgnoreSkills: []string{"higgsfield"},
 	})
 	if err != nil {
 		t.Fatalf("Launch(bb) error = %v", err)
@@ -160,7 +193,19 @@ func TestLaunchBBSpawnsAndExtractsThreadID(t *testing.T) {
 	if res.ThreadID != "thr_new99" || res.Ref != "@thread:thr_new99" {
 		t.Errorf("LaunchResult = %+v", res)
 	}
-	if !strings.Contains(res.Command, "'--parent-self'") || !strings.Contains(res.Command, "'--new-environment' 'worktree'") {
+	if res.EnvironmentID != "env_wt1" || res.WorkDir != worktreeDir {
+		t.Errorf("Worktree env = (%q, %q), want (env_wt1, %q)", res.EnvironmentID, res.WorkDir, worktreeDir)
+	}
+	if res.MountedSkills == nil || !reflect.DeepEqual(res.MountedSkills.Mounted, []string{"tdd"}) {
+		t.Errorf("MountedSkills = %+v, want [tdd]", res.MountedSkills)
+	}
+	if _, err := os.Stat(filepath.Join(worktreeDir, ".agents", "skills", "tdd", "SKILL.md")); err != nil {
+		t.Errorf("expected tdd mounted in worktreeDir: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(worktreeDir, ".agents", "skills", "higgsfield")); !os.IsNotExist(err) {
+		t.Errorf("higgsfield should have been ignored")
+	}
+	if !strings.Contains(res.Command, "'--environment' 'env_wt1'") || !strings.Contains(res.Command, "'--parent-self'") {
 		t.Errorf("Command = %s", res.Command)
 	}
 }

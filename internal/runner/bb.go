@@ -8,6 +8,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/ramory-l/hof/internal/config"
+	"github.com/ramory-l/hof/internal/skills"
 )
 
 type bbProject struct {
@@ -21,6 +24,11 @@ type bbProject struct {
 type bbProvider struct {
 	ID        string `json:"id"`
 	Available bool   `json:"available"`
+}
+
+type bbEnvironment struct {
+	ID   string `json:"id"`
+	Path string `json:"path"`
 }
 
 func discoverBB(ctx context.Context, ex Exec, target TargetInfo) RunnerInfo {
@@ -81,7 +89,6 @@ func matchBBProject(ctx context.Context, ex Exec, targetDir string) (bbProject, 
 	}
 
 	want := canonicalDir(targetDir)
-	// Prefer exact match first.
 	for _, p := range projects {
 		for _, src := range p.Sources {
 			if src.Path == "" {
@@ -92,7 +99,6 @@ func matchBBProject(ctx context.Context, ex Exec, targetDir string) (bbProject, 
 			}
 		}
 	}
-	// Fallback: longest matching parent source directory.
 	var best bbProject
 	bestLen := -1
 	for _, p := range projects {
@@ -116,7 +122,7 @@ func matchBBProject(ctx context.Context, ex Exec, targetDir string) (bbProject, 
 	return bbProject{}, false
 }
 
-func launchBB(ctx context.Context, ex Exec, target TargetInfo, req LaunchRequest) (LaunchResult, error) {
+func launchBB(ctx context.Context, ex Exec, cfg config.Resolved, target TargetInfo, req LaunchRequest) (LaunchResult, error) {
 	if _, err := ex.LookPath("bb"); err != nil {
 		return LaunchResult{}, errors.New("bb binary not found on PATH")
 	}
@@ -154,6 +160,84 @@ func launchBB(ctx context.Context, ex Exec, target TargetInfo, req LaunchRequest
 		return LaunchResult{}, fmt.Errorf("invalid --env %q (expected worktree or checkout)", envMode)
 	}
 
+	wantMount := cfg.Skills.Enabled() && !req.NoSkills
+	mountOpts := skills.MountOptions{
+		Ignore:   req.IgnoreSkills,
+		Only:     req.OnlySkills,
+		StateDir: cfg.StoreDir,
+		DryRun:   req.DryRun,
+	}
+
+	workDir := target.Dir
+	envID := ""
+	var envCreateCmd string
+	var mountRep *skills.MountReport
+
+	// When mounting skills into a fresh BB worktree, pre-create the worktree
+	// environment so hof can mount the filtered skills directly into its path
+	// before the thread starts.
+	if envMode == "worktree" && wantMount {
+		inputsJSON, err := buildBBWorktreeInputs(req.BaseBranch)
+		if err != nil {
+			return LaunchResult{}, err
+		}
+		createArgs := []string{
+			"environment", "create",
+			"--json",
+			"--project", projectID,
+			"--provider", "git-worktree",
+			"--inputs", inputsJSON,
+		}
+		if req.Title != "" {
+			createArgs = append(createArgs, "--name", req.Title)
+		}
+		envCreateCmd = formatCommand("bb", createArgs)
+
+		if req.DryRun {
+			rep, err := skills.Mount(cfg.Skills, target.Dir, mountOpts)
+			if err != nil {
+				return LaunchResult{}, err
+			}
+			mountRep = &rep
+		} else {
+			// Validate skill filters before creating a real worktree.
+			if _, err := skills.Mount(cfg.Skills, target.Dir, skills.MountOptions{
+				Ignore: req.IgnoreSkills,
+				Only:   req.OnlySkills,
+				DryRun: true,
+			}); err != nil {
+				return LaunchResult{}, err
+			}
+
+			stdout, stderr, err := ex.Run(ctx, "", "bb", createArgs...)
+			if err != nil {
+				detail := strings.TrimSpace(string(stderr))
+				if detail == "" {
+					detail = strings.TrimSpace(string(stdout))
+				}
+				return LaunchResult{}, fmt.Errorf("bb environment create failed: %w: %s", err, detail)
+			}
+			envObj, err := parseBBEnvironment(stdout)
+			if err != nil {
+				return LaunchResult{}, err
+			}
+			envID = envObj.ID
+			workDir = envObj.Path
+
+			rep, err := skills.Mount(cfg.Skills, workDir, mountOpts)
+			if err != nil {
+				return LaunchResult{}, fmt.Errorf("mount skills in worktree %s (%s): %w", envID, workDir, err)
+			}
+			mountRep = &rep
+		}
+	} else if envMode == "checkout" && wantMount {
+		rep, err := skills.Mount(cfg.Skills, target.Dir, mountOpts)
+		if err != nil {
+			return LaunchResult{}, err
+		}
+		mountRep = &rep
+	}
+
 	sourceThread := strings.TrimSpace(req.Doc.SourceThread)
 	if sourceThread == "" {
 		sourceThread = strings.TrimSpace(ex.Getenv("BB_THREAD_ID"))
@@ -161,9 +245,10 @@ func launchBB(ctx context.Context, ex Exec, target TargetInfo, req LaunchRequest
 
 	promptFile := req.Doc.File
 	var cleanupPrompt func()
-	if sourceThread != "" && !strings.Contains(req.Doc.Body, "@thread:"+sourceThread) {
+	if !req.DryRun && sourceThread != "" && !strings.Contains(req.Doc.Body, "@thread:"+sourceThread) {
 		tmpFile, err := os.CreateTemp("", "hof-bb-prompt-*.md")
 		if err != nil {
+			rollbackMount(cfg, workDir, mountRep, req.DryRun)
 			return LaunchResult{}, fmt.Errorf("create temp prompt file: %w", err)
 		}
 		tmpPath := tmpFile.Name()
@@ -175,6 +260,7 @@ func launchBB(ctx context.Context, ex Exec, target TargetInfo, req LaunchRequest
 		if _, err := tmpFile.WriteString(content); err != nil {
 			_ = tmpFile.Close()
 			cleanupPrompt()
+			rollbackMount(cfg, workDir, mountRep, req.DryRun)
 			return LaunchResult{}, fmt.Errorf("write temp prompt file: %w", err)
 		}
 		_ = tmpFile.Close()
@@ -196,12 +282,17 @@ func launchBB(ctx context.Context, ex Exec, target TargetInfo, req LaunchRequest
 	if mode == "child" {
 		args = append(args, "--parent-self")
 	}
-	if envMode == "worktree" {
+	switch {
+	case envID != "":
+		args = append(args, "--environment", envID)
+	case envMode == "worktree" && wantMount && req.DryRun:
+		args = append(args, "--environment", "<created-worktree-env-id>")
+	case envMode == "worktree":
 		args = append(args, "--new-environment", "worktree")
 		if strings.TrimSpace(req.BaseBranch) != "" {
 			args = append(args, "--base-branch", strings.TrimSpace(req.BaseBranch))
 		}
-	} else {
+	default:
 		args = append(args, "--environment", target.Dir)
 	}
 	if strings.TrimSpace(req.Provider) != "" {
@@ -218,19 +309,32 @@ func launchBB(ctx context.Context, ex Exec, target TargetInfo, req LaunchRequest
 	}
 
 	cmdStr := formatCommand("bb", args)
+	if envCreateCmd != "" {
+		cmdStr = envCreateCmd + " && " + cmdStr
+	}
+
+	unmountCmd := ""
+	if mountRep != nil && len(mountRep.Mounted) > 0 {
+		unmountCmd = "hof unmount --dir " + ShellQuote(workDir)
+	}
+
 	if req.DryRun {
 		return LaunchResult{
-			Runner:    "bb",
-			TargetDir: target.Dir,
-			File:      req.Doc.File,
-			Title:     req.Title,
-			DryRun:    true,
-			Command:   cmdStr,
+			Runner:        "bb",
+			TargetDir:     target.Dir,
+			WorkDir:       workDir,
+			File:          req.Doc.File,
+			Title:         req.Title,
+			DryRun:        true,
+			Command:       cmdStr,
+			MountedSkills: mountRep,
+			UnmountCmd:    unmountCmd,
 		}, nil
 	}
 
 	stdout, stderr, err := ex.Run(ctx, "", "bb", args...)
 	if err != nil {
+		rollbackMount(cfg, workDir, mountRep, false)
 		detail := strings.TrimSpace(string(stderr))
 		if detail == "" {
 			detail = strings.TrimSpace(string(stdout))
@@ -245,15 +349,72 @@ func launchBB(ctx context.Context, ex Exec, target TargetInfo, req LaunchRequest
 	}
 
 	return LaunchResult{
-		Runner:    "bb",
-		TargetDir: target.Dir,
-		File:      req.Doc.File,
-		Title:     req.Title,
-		ThreadID:  threadID,
-		Ref:       ref,
-		Command:   cmdStr,
-		Output:    strings.TrimSpace(string(stdout)),
+		Runner:        "bb",
+		TargetDir:     target.Dir,
+		WorkDir:       workDir,
+		EnvironmentID: envID,
+		File:          req.Doc.File,
+		Title:         req.Title,
+		ThreadID:      threadID,
+		Ref:           ref,
+		Command:       cmdStr,
+		MountedSkills: mountRep,
+		UnmountCmd:    unmountCmd,
+		Output:        strings.TrimSpace(string(stdout)),
 	}, nil
+}
+
+func rollbackMount(cfg config.Resolved, workDir string, rep *skills.MountReport, dryRun bool) {
+	if rep == nil || dryRun {
+		return
+	}
+	_, _ = skills.Unmount(cfg.Skills, workDir, skills.UnmountOptions{StateDir: cfg.StoreDir})
+}
+
+func buildBBWorktreeInputs(baseBranch string) (string, error) {
+	branch := map[string]string{"kind": "default"}
+	if b := strings.TrimSpace(baseBranch); b != "" {
+		branch = map[string]string{"kind": "named", "name": b}
+	}
+	payload := map[string]any{
+		"branch":  branch,
+		"folders": []string{},
+	}
+	b, err := json.Marshal(payload)
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
+}
+
+func parseBBEnvironment(raw []byte) (bbEnvironment, error) {
+	var top map[string]any
+	if err := json.Unmarshal(raw, &top); err != nil {
+		return bbEnvironment{}, fmt.Errorf("parse bb environment create output: %w", err)
+	}
+	var env bbEnvironment
+	if id, ok := top["id"].(string); ok {
+		env.ID = id
+	}
+	if p, ok := top["path"].(string); ok {
+		env.Path = p
+	}
+	if nested, ok := top["environment"].(map[string]any); ok {
+		if env.ID == "" {
+			if id, ok := nested["id"].(string); ok {
+				env.ID = id
+			}
+		}
+		if env.Path == "" {
+			if p, ok := nested["path"].(string); ok {
+				env.Path = p
+			}
+		}
+	}
+	if env.ID == "" || env.Path == "" {
+		return bbEnvironment{}, fmt.Errorf("bb environment create response missing id or path: %s", strings.TrimSpace(string(raw)))
+	}
+	return env, nil
 }
 
 func extractBBThreadID(raw []byte) string {

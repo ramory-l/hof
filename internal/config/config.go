@@ -10,6 +10,9 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
+// DefaultSkillDest is the standard relative skill directory inside a target project.
+const DefaultSkillDest = ".agents/skills"
+
 // Config represents ~/.config/hof/config.yaml.
 type Config struct {
 	StoreDir string                `yaml:"store_dir"`
@@ -18,44 +21,44 @@ type Config struct {
 	Agents   map[string]AgentSpec  `yaml:"agents"`
 }
 
-// SkillsConfig defines the single universal symlink-based skill distribution:
-// source/<skill> -> target.Dir/<skill>.
+// SkillsConfig defines the master skills directory, relative destination
+// directories inside each target project, and default ignored skills.
 type SkillsConfig struct {
-	Source           string        `yaml:"source"`
-	AutoSyncOnLaunch *bool         `yaml:"auto_sync_on_launch"`
-	Targets          []SkillTarget `yaml:"targets"`
+	Source string   `yaml:"source"`
+	Dests  []string `yaml:"dests"`
+	Ignore []string `yaml:"ignore"`
 }
 
-// SkillTarget describes one directory where skills from Source are symlinked.
-type SkillTarget struct {
-	Name    string `yaml:"name"`
-	Dir     string `yaml:"dir"`
-	Enabled *bool  `yaml:"enabled"`
+// Enabled reports whether a master skills source directory is configured.
+func (s SkillsConfig) Enabled() bool {
+	return strings.TrimSpace(s.Source) != ""
 }
 
-// IsEnabled returns true unless explicitly disabled.
-func (t SkillTarget) IsEnabled() bool {
-	if t.Enabled == nil {
-		return true
+// EffectiveDests returns cleaned relative destination paths inside a target project,
+// defaulting to [".agents/skills"].
+func (s SkillsConfig) EffectiveDests() ([]string, error) {
+	if len(s.Dests) == 0 {
+		return []string{DefaultSkillDest}, nil
 	}
-	return *t.Enabled
-}
-
-// ShouldAutoSyncOnLaunch returns true by default when both Source and at least
-// one enabled Target are configured, unless explicitly set to false.
-func (s SkillsConfig) ShouldAutoSyncOnLaunch() bool {
-	if s.AutoSyncOnLaunch != nil {
-		return *s.AutoSyncOnLaunch
-	}
-	if strings.TrimSpace(s.Source) == "" {
-		return false
-	}
-	for _, t := range s.Targets {
-		if t.IsEnabled() && strings.TrimSpace(t.Dir) != "" {
-			return true
+	seen := make(map[string]bool, len(s.Dests))
+	out := make([]string, 0, len(s.Dests))
+	for _, raw := range s.Dests {
+		d := filepath.Clean(strings.TrimSpace(raw))
+		if d == "" || d == "." {
+			continue
+		}
+		if filepath.IsAbs(d) || d == ".." || strings.HasPrefix(d, ".."+string(filepath.Separator)) {
+			return nil, fmt.Errorf("skills.dests entry %q must be a relative path inside the target project", raw)
+		}
+		if !seen[d] {
+			seen[d] = true
+			out = append(out, d)
 		}
 	}
-	return false
+	if len(out) == 0 {
+		return []string{DefaultSkillDest}, nil
+	}
+	return out, nil
 }
 
 // RunnerSpec defines a custom launch runner in config.yaml.
@@ -158,19 +161,17 @@ func Resolve(opts Options) (Resolved, error) {
 	if strings.TrimSpace(skillsCfg.Source) != "" {
 		skillsCfg.Source = ExpandPath(skillsCfg.Source, homeDir, getenv)
 	}
-
-	targets := make([]SkillTarget, 0, len(skillsCfg.Targets))
-	for _, t := range skillsCfg.Targets {
-		t.Name = strings.TrimSpace(t.Name)
-		if strings.TrimSpace(t.Dir) != "" {
-			t.Dir = ExpandPath(t.Dir, homeDir, getenv)
-		}
-		if t.Name == "" && t.Dir != "" {
-			t.Name = filepath.Base(t.Dir)
-		}
-		targets = append(targets, t)
+	if _, err := skillsCfg.EffectiveDests(); err != nil {
+		return Resolved{}, err
 	}
-	skillsCfg.Targets = targets
+
+	cleanIgnore := make([]string, 0, len(skillsCfg.Ignore))
+	for _, s := range skillsCfg.Ignore {
+		if t := strings.TrimSpace(s); t != "" {
+			cleanIgnore = append(cleanIgnore, t)
+		}
+	}
+	skillsCfg.Ignore = cleanIgnore
 
 	runners := make(map[string]RunnerSpec, len(raw.Runners))
 	for k, v := range raw.Runners {

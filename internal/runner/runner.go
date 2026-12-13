@@ -13,6 +13,7 @@ import (
 	"text/template"
 
 	"github.com/ramory-l/hof/internal/config"
+	"github.com/ramory-l/hof/internal/skills"
 	"github.com/ramory-l/hof/internal/store"
 )
 
@@ -55,6 +56,15 @@ type CurrentInfo struct {
 	BBThreadID string `json:"bb_thread_id,omitempty"`
 }
 
+// SkillsSummary reports available master skills, default ignores, and active mounts.
+type SkillsSummary struct {
+	Source        string   `json:"source"`
+	Dests         []string `json:"dests"`
+	Available     []string `json:"available"`
+	DefaultIgnore []string `json:"default_ignore,omitempty"`
+	Mounted       []string `json:"mounted,omitempty"`
+}
+
 // AgentInfo describes a detected CLI coding agent.
 type AgentInfo struct {
 	ID        string `json:"id"`
@@ -64,27 +74,27 @@ type AgentInfo struct {
 
 // RunnerInfo describes one launch backend and its detected capabilities.
 type RunnerInfo struct {
-	ID          string            `json:"id"`
-	Kind        string            `json:"kind"` // builtin | custom
-	Description string            `json:"description,omitempty"`
-	Available   bool              `json:"available"`
-	Reason      string            `json:"reason,omitempty"`
-	ProjectID   string            `json:"project_id,omitempty"`
-	ProjectName string            `json:"project_name,omitempty"`
-	Providers   []string          `json:"providers,omitempty"`
-	Modes       []string          `json:"modes,omitempty"`
-	Envs        []string          `json:"envs,omitempty"`
-	InSession   *bool             `json:"in_session,omitempty"`
-	Sessions    []string          `json:"sessions,omitempty"`
-	Extra       map[string]string `json:"extra,omitempty"`
+	ID          string   `json:"id"`
+	Kind        string   `json:"kind"` // builtin | custom
+	Description string   `json:"description,omitempty"`
+	Available   bool     `json:"available"`
+	Reason      string   `json:"reason,omitempty"`
+	ProjectID   string   `json:"project_id,omitempty"`
+	ProjectName string   `json:"project_name,omitempty"`
+	Providers   []string `json:"providers,omitempty"`
+	Modes       []string `json:"modes,omitempty"`
+	Envs        []string `json:"envs,omitempty"`
+	InSession   *bool    `json:"in_session,omitempty"`
+	Sessions    []string `json:"sessions,omitempty"`
 }
 
 // DiscoverResult is returned by `hof discover`.
 type DiscoverResult struct {
-	Target  TargetInfo   `json:"target"`
-	Current CurrentInfo  `json:"current"`
-	Agents  []AgentInfo  `json:"agents"`
-	Runners []RunnerInfo `json:"runners"`
+	Target  TargetInfo     `json:"target"`
+	Current CurrentInfo    `json:"current"`
+	Skills  *SkillsSummary `json:"skills,omitempty"`
+	Agents  []AgentInfo    `json:"agents"`
+	Runners []RunnerInfo   `json:"runners"`
 }
 
 // LaunchRequest configures `hof launch`.
@@ -103,23 +113,30 @@ type LaunchRequest struct {
 	ReasoningLevel string // bb reasoning level override
 	PermissionMode string // bb permission mode override
 	Session        string // zellij / tmux session name override
+	IgnoreSkills   []string
+	OnlySkills     []string
+	NoSkills       bool
 	DryRun         bool
 }
 
 // LaunchResult is returned by `hof launch`.
 type LaunchResult struct {
-	Runner    string            `json:"runner"`
-	TargetDir string            `json:"target_dir"`
-	File      string            `json:"file"`
-	Title     string            `json:"title,omitempty"`
-	DryRun    bool              `json:"dry_run,omitempty"`
-	ThreadID  string            `json:"thread_id,omitempty"`
-	Ref       string            `json:"ref,omitempty"`
-	Agent     string            `json:"agent,omitempty"`
-	Session   string            `json:"session,omitempty"`
-	Command   string            `json:"command,omitempty"`
-	Commands  map[string]string `json:"commands,omitempty"`
-	Output    string            `json:"output,omitempty"`
+	Runner        string              `json:"runner"`
+	TargetDir     string              `json:"target_dir"`
+	WorkDir       string              `json:"work_dir,omitempty"`
+	EnvironmentID string              `json:"environment_id,omitempty"`
+	File          string              `json:"file"`
+	Title         string              `json:"title,omitempty"`
+	DryRun        bool                `json:"dry_run,omitempty"`
+	ThreadID      string              `json:"thread_id,omitempty"`
+	Ref           string              `json:"ref,omitempty"`
+	Agent         string              `json:"agent,omitempty"`
+	Session       string              `json:"session,omitempty"`
+	Command       string              `json:"command,omitempty"`
+	Commands      map[string]string   `json:"commands,omitempty"`
+	MountedSkills *skills.MountReport `json:"mounted_skills,omitempty"`
+	UnmountCmd    string              `json:"unmount_cmd,omitempty"`
+	Output        string              `json:"output,omitempty"`
 }
 
 // DefaultAgents returns the built-in CLI coding agent definitions.
@@ -190,7 +207,7 @@ func ResolveTarget(ctx context.Context, ex Exec, dir string) (TargetInfo, error)
 	return info, nil
 }
 
-// Discover probes target metadata, available CLI agents, and available launch runners.
+// Discover probes target metadata, configured skills, available CLI agents, and launch runners.
 func Discover(ctx context.Context, ex Exec, cfg config.Resolved, targetDir string) (DiscoverResult, error) {
 	if ex == nil {
 		ex = OSExec{}
@@ -201,6 +218,21 @@ func Discover(ctx context.Context, ex Exec, cfg config.Resolved, targetDir strin
 	}
 	wd, _ := os.Getwd()
 
+	var skillSummary *SkillsSummary
+	if cfg.Skills.Enabled() {
+		avail, err := skills.DiscoverSourceSkills(cfg.Skills.Source)
+		if err == nil {
+			dests, _ := cfg.Skills.EffectiveDests()
+			skillSummary = &SkillsSummary{
+				Source:        cfg.Skills.Source,
+				Dests:         dests,
+				Available:     avail,
+				DefaultIgnore: cfg.Skills.Ignore,
+				Mounted:       skills.MountedIn(cfg.Skills, target.Dir),
+			}
+		}
+	}
+
 	agents := discoverAgents(ex, cfg.Agents)
 
 	runners := []RunnerInfo{
@@ -209,7 +241,6 @@ func Discover(ctx context.Context, ex Exec, cfg config.Resolved, targetDir strin
 		discoverTmux(ctx, ex),
 	}
 
-	// Custom YAML runners (sorted for deterministic output).
 	customNames := make([]string, 0, len(cfg.Runners))
 	for name := range cfg.Runners {
 		customNames = append(customNames, name)
@@ -232,12 +263,13 @@ func Discover(ctx context.Context, ex Exec, cfg config.Resolved, targetDir strin
 			Dir:        wd,
 			BBThreadID: strings.TrimSpace(ex.Getenv("BB_THREAD_ID")),
 		},
+		Skills:  skillSummary,
 		Agents:  agents,
 		Runners: runners,
 	}, nil
 }
 
-// Launch dispatches a handoff launch to the requested runner.
+// Launch mounts filtered skills into the active workspace and starts the chosen runner.
 func Launch(ctx context.Context, ex Exec, cfg config.Resolved, req LaunchRequest) (LaunchResult, error) {
 	if ex == nil {
 		ex = OSExec{}
@@ -264,23 +296,57 @@ func Launch(ctx context.Context, ex Exec, cfg config.Resolved, req LaunchRequest
 		req.Title = "Handoff: " + target.Name
 	}
 
-	// Custom runner overrides built-ins if explicitly configured with the same name.
-	if spec, ok := cfg.Runners[runnerID]; ok {
-		return launchCustom(ctx, ex, runnerID, spec, target, req)
+	// BB handles its own mounting because worktree mode creates a fresh worktree
+	// directory first via `bb environment create` and mounts skills into that path.
+	if _, isCustom := cfg.Runners[runnerID]; !isCustom && runnerID == "bb" {
+		return launchBB(ctx, ex, cfg, target, req)
 	}
 
-	switch runnerID {
-	case "bb":
-		return launchBB(ctx, ex, target, req)
-	case "zellij":
-		return launchZellij(ctx, ex, cfg, target, req)
-	case "tmux":
-		return launchTmux(ctx, ex, cfg, target, req)
-	case "manual":
-		return launchManual(ctx, ex, cfg, target, req)
-	default:
-		return LaunchResult{}, fmt.Errorf("unknown runner %q (run `hof discover` to see available runners)", runnerID)
+	var mountRep *skills.MountReport
+	if cfg.Skills.Enabled() && !req.NoSkills {
+		rep, err := skills.Mount(cfg.Skills, target.Dir, skills.MountOptions{
+			Ignore:   req.IgnoreSkills,
+			Only:     req.OnlySkills,
+			StateDir: cfg.StoreDir,
+			DryRun:   req.DryRun,
+		})
+		if err != nil {
+			return LaunchResult{}, err
+		}
+		mountRep = &rep
 	}
+
+	var res LaunchResult
+	if spec, ok := cfg.Runners[runnerID]; ok {
+		res, err = launchCustom(ctx, ex, runnerID, spec, target, req)
+	} else {
+		switch runnerID {
+		case "zellij":
+			res, err = launchZellij(ctx, ex, cfg, target, req)
+		case "tmux":
+			res, err = launchTmux(ctx, ex, cfg, target, req)
+		case "manual":
+			res, err = launchManual(ctx, ex, cfg, target, req)
+		default:
+			err = fmt.Errorf("unknown runner %q (run `hof discover` to see available runners)", runnerID)
+		}
+	}
+	if err != nil {
+		// Roll back freshly mounted skills if the launch itself failed.
+		if mountRep != nil && !req.DryRun {
+			_, _ = skills.Unmount(cfg.Skills, target.Dir, skills.UnmountOptions{StateDir: cfg.StoreDir})
+		}
+		return LaunchResult{}, err
+	}
+
+	res.WorkDir = target.Dir
+	if mountRep != nil {
+		res.MountedSkills = mountRep
+		if len(mountRep.Mounted) > 0 {
+			res.UnmountCmd = "hof unmount --dir " + ShellQuote(target.Dir)
+		}
+	}
+	return res, nil
 }
 
 func mergedAgents(custom map[string]config.AgentSpec) map[string]config.AgentSpec {

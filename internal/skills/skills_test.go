@@ -2,8 +2,10 @@ package skills
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/ramory-l/hof/internal/config"
@@ -20,106 +22,116 @@ func createSkill(t *testing.T, root, name string) {
 	}
 }
 
-func TestSyncStatusPruneAndClean(t *testing.T) {
+func initGitRepo(t *testing.T, dir string) {
+	t.Helper()
+	cmd := exec.Command("git", "init", "-q", dir)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git init failed: %v: %s", err, out)
+	}
+}
+
+func TestMountFilterGitExcludeAndUnmount(t *testing.T) {
 	source := t.TempDir()
-	targetBB := filepath.Join(t.TempDir(), "bb-skills")
-	targetCodex := filepath.Join(t.TempDir(), "codex-skills")
-	foreignSource := t.TempDir()
+	stateDir := t.TempDir()
+	project := t.TempDir()
+	initGitRepo(t, project)
 
 	createSkill(t, source, "tdd")
-	createSkill(t, source, "handoff")
-	// Directory without SKILL.md should be ignored.
-	if err := os.MkdirAll(filepath.Join(source, "not-a-skill"), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	createSkill(t, source, "code-review")
+	createSkill(t, source, "higgsfield")
+	createSkill(t, source, "cloudflare")
 
-	// Pre-populate targetBB with a foreign symlink and a conflicting real directory.
-	if err := os.MkdirAll(targetBB, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	createSkill(t, foreignSource, "third-party")
-	if err := os.Symlink(filepath.Join(foreignSource, "third-party"), filepath.Join(targetBB, "third-party")); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(filepath.Join(targetBB, "tdd"), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	// Pre-existing project-owned skill with same name as one source skill ("tdd") and one unique ("project-own").
+	createSkill(t, filepath.Join(project, ".agents", "skills"), "project-own")
+	createSkill(t, filepath.Join(project, ".agents", "skills"), "tdd")
 
 	cfg := config.SkillsConfig{
 		Source: source,
-		Targets: []config.SkillTarget{
-			{Name: "bb", Dir: targetBB},
-			{Name: "codex", Dir: targetCodex},
-		},
+		Dests:  []string{".agents/skills"},
+		Ignore: []string{"higgsfield"},
 	}
 
-	// Sync first time.
-	rep, err := Sync(cfg, Options{})
+	// Mount with additional flag ignore ("cloudflare").
+	rep, err := Mount(cfg, project, MountOptions{
+		Ignore:   []string{"cloudflare"},
+		StateDir: stateDir,
+	})
 	if err != nil {
-		t.Fatalf("Sync() error = %v", err)
+		t.Fatalf("Mount() error = %v", err)
 	}
-	if want := []string{"handoff", "tdd"}; !reflect.DeepEqual(rep.Skills, want) {
-		t.Fatalf("Skills = %v, want %v", rep.Skills, want)
+	if want := []string{"code-review"}; !reflect.DeepEqual(rep.Mounted, want) {
+		t.Errorf("Mounted = %v, want %v", rep.Mounted, want)
 	}
-	if got := rep.Targets[0].Linked; !reflect.DeepEqual(got, []string{"handoff"}) {
-		t.Errorf("bb.Linked = %v, want [handoff]", got)
+	if want := []string{"cloudflare", "higgsfield"}; !reflect.DeepEqual(rep.Ignored, want) {
+		t.Errorf("Ignored = %v, want %v", rep.Ignored, want)
 	}
-	if got := rep.Targets[0].Conflicts; !reflect.DeepEqual(got, []string{"tdd"}) {
-		t.Errorf("bb.Conflicts = %v, want [tdd]", got)
-	}
-	if got := rep.Targets[1].Linked; !reflect.DeepEqual(got, []string{"handoff", "tdd"}) {
-		t.Errorf("codex.Linked = %v, want [handoff tdd]", got)
+	if want := []string{"tdd"}; !reflect.DeepEqual(rep.SkippedExisting, want) {
+		t.Errorf("SkippedExisting = %v, want %v", rep.SkippedExisting, want)
 	}
 
-	// Second sync is idempotent.
-	rep2, err := Sync(cfg, Options{})
+	// Verify git status stays clean (mounted skill excluded via .git/info/exclude).
+	// Ignore pre-existing project-own/tdd by checking code-review specifically is ignored.
+	cmd := exec.Command("git", "-C", project, "check-ignore", "-q", ".agents/skills/code-review/SKILL.md")
+	if err := cmd.Run(); err != nil {
+		t.Errorf("expected mounted skill to be ignored by git info/exclude: %v", err)
+	}
+
+	// Verify MountedIn detects only hof-managed skills.
+	if got := MountedIn(cfg, project); !reflect.DeepEqual(got, []string{"code-review"}) {
+		t.Errorf("MountedIn() = %v, want [code-review]", got)
+	}
+
+	// Verify mounts state recorded.
+	mounts, err := ListMounts(stateDir)
+	if err != nil || len(mounts) != 1 {
+		t.Fatalf("ListMounts() = (%v, %v), want 1 record", mounts, err)
+	}
+
+	// Re-mount with --only cloudflare (overrides global ignore, removes stale code-review).
+	rep2, err := Mount(cfg, project, MountOptions{
+		Only:     []string{"cloudflare"},
+		StateDir: stateDir,
+	})
 	if err != nil {
-		t.Fatalf("second Sync() error = %v", err)
+		t.Fatalf("Mount(--only) error = %v", err)
 	}
-	if len(rep2.Targets[1].Linked) != 0 || !reflect.DeepEqual(rep2.Targets[1].OK, []string{"handoff", "tdd"}) {
-		t.Errorf("second codex sync = %+v", rep2.Targets[1])
+	if !reflect.DeepEqual(rep2.Mounted, []string{"cloudflare"}) {
+		t.Errorf("rep2.Mounted = %v, want [cloudflare]", rep2.Mounted)
+	}
+	if !reflect.DeepEqual(rep2.Removed, []string{"code-review"}) {
+		t.Errorf("rep2.Removed = %v, want [code-review]", rep2.Removed)
 	}
 
-	// Delete a skill in source -> Status sees stale, Sync prunes only managed symlink.
-	if err := os.RemoveAll(filepath.Join(source, "handoff")); err != nil {
+	// Unmount cleans only hof-mounted skills and strips exclude block; project-own & tdd survive.
+	unRep, err := Unmount(cfg, project, UnmountOptions{StateDir: stateDir})
+	if err != nil {
+		t.Fatalf("Unmount() error = %v", err)
+	}
+	if !reflect.DeepEqual(unRep.Removed, []string{"cloudflare"}) {
+		t.Errorf("Unmount.Removed = %v, want [cloudflare]", unRep.Removed)
+	}
+	if _, err := os.Stat(filepath.Join(project, ".agents", "skills", "project-own", "SKILL.md")); err != nil {
+		t.Errorf("project-own skill should remain intact: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(project, ".agents", "skills", "tdd", "SKILL.md")); err != nil {
+		t.Errorf("unmanaged tdd skill should remain intact: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(project, ".agents", "skills", "cloudflare")); !os.IsNotExist(err) {
+		t.Errorf("cloudflare should have been removed")
+	}
+
+	excludeBytes, err := os.ReadFile(unRep.GitExcludePath)
+	if err != nil {
 		t.Fatal(err)
 	}
-	st, err := Status(cfg, Options{})
-	if err != nil {
-		t.Fatalf("Status() error = %v", err)
+	if strings.Contains(string(excludeBytes), "hof managed skills") {
+		t.Errorf("expected hof block removed from git exclude, got:\n%s", string(excludeBytes))
 	}
-	if !reflect.DeepEqual(st.Targets[0].Stale, []string{"handoff"}) {
-		t.Errorf("bb.Stale = %v, want [handoff]", st.Targets[0].Stale)
-	}
+}
 
-	rep3, err := Sync(cfg, Options{})
-	if err != nil {
-		t.Fatalf("prune Sync() error = %v", err)
-	}
-	if !reflect.DeepEqual(rep3.Targets[0].Pruned, []string{"handoff"}) {
-		t.Errorf("bb.Pruned = %v, want [handoff]", rep3.Targets[0].Pruned)
-	}
-	if !reflect.DeepEqual(rep3.Targets[1].Pruned, []string{"handoff"}) {
-		t.Errorf("codex.Pruned = %v, want [handoff]", rep3.Targets[1].Pruned)
-	}
-
-	// Foreign symlink and real dir in targetBB must remain intact.
-	if _, err := os.Lstat(filepath.Join(targetBB, "third-party")); err != nil {
-		t.Errorf("foreign symlink removed unexpectedly: %v", err)
-	}
-	if _, err := os.Stat(filepath.Join(targetBB, "tdd")); err != nil {
-		t.Errorf("conflicting real dir removed unexpectedly: %v", err)
-	}
-
-	// Clean codex target removes remaining managed symlink 'tdd'.
-	cleanRep, err := Clean(cfg, Options{TargetFilter: "codex"})
-	if err != nil {
-		t.Fatalf("Clean() error = %v", err)
-	}
-	if len(cleanRep.Targets) != 1 || !reflect.DeepEqual(cleanRep.Targets[0].Pruned, []string{"tdd"}) {
-		t.Errorf("Clean(codex) = %+v", cleanRep.Targets)
-	}
-	if _, err := os.Lstat(filepath.Join(targetCodex, "tdd")); !os.IsNotExist(err) {
-		t.Errorf("codex/tdd should have been removed")
+func TestFilterSkillsUnknownOnlyErrors(t *testing.T) {
+	_, _, err := FilterSkills([]string{"tdd"}, nil, nil, []string{"nonexistent"})
+	if err == nil {
+		t.Fatal("expected error for unknown skill in --only")
 	}
 }

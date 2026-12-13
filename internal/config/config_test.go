@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
 )
 
@@ -21,12 +22,15 @@ func TestResolveMissingDefaultConfigUsesDefaults(t *testing.T) {
 	if res.ConfigPath != "" {
 		t.Errorf("ConfigPath = %q, want empty", res.ConfigPath)
 	}
-	wantStore := filepath.Join(tmp, "hof")
-	if res.StoreDir != wantStore {
-		t.Errorf("StoreDir = %q, want %q", res.StoreDir, wantStore)
+	if got, want := res.StoreDir, filepath.Join(tmp, "hof"); got != want {
+		t.Errorf("StoreDir = %q, want %q", got, want)
 	}
-	if res.Skills.ShouldAutoSyncOnLaunch() {
-		t.Errorf("ShouldAutoSyncOnLaunch() = true, want false when unconfigured")
+	if res.Skills.Enabled() {
+		t.Errorf("Skills.Enabled() = true, want false when source is unset")
+	}
+	dests, err := res.Skills.EffectiveDests()
+	if err != nil || !reflect.DeepEqual(dests, []string{".agents/skills"}) {
+		t.Errorf("EffectiveDests() = (%v, %v), want [.agents/skills]", dests, err)
 	}
 }
 
@@ -37,6 +41,16 @@ func TestResolveExplicitMissingConfigErrors(t *testing.T) {
 	})
 	if err == nil {
 		t.Fatal("Resolve() expected error for missing explicit config, got nil")
+	}
+}
+
+func TestResolveRejectsEscapingSkillDest(t *testing.T) {
+	cfgFile := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(cfgFile, []byte("skills:\n  source: /tmp/skills\n  dests:\n    - ../outside\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Resolve(Options{FlagConfig: cfgFile, Getenv: func(string) string { return "" }}); err == nil {
+		t.Fatal("expected error for escaping dest path")
 	}
 }
 
@@ -51,14 +65,12 @@ func TestResolveLoadsAndExpandsYAML(t *testing.T) {
 store_dir: ~/cache/hof-docs
 skills:
   source: ~/homerepo/skills
-  targets:
-    - name: bb
-      dir: ~/.bb/skills
-    - name: codex
-      dir: $CODEX_HOME/skills
-    - name: disabled
-      dir: ~/.disabled/skills
-      enabled: false
+  dests:
+    - .agents/skills
+    - .claude/skills
+  ignore:
+    - higgsfield
+    - cloudflare
 runners:
   rex:
     description: Custom rex runner
@@ -73,12 +85,9 @@ agents:
 		t.Fatal(err)
 	}
 
-	env := map[string]string{
-		"CODEX_HOME": filepath.Join(home, "custom-codex"),
-	}
 	res, err := Resolve(Options{
 		HomeDir: home,
-		Getenv:  func(k string) string { return env[k] },
+		Getenv:  func(string) string { return "" },
 	})
 	if err != nil {
 		t.Fatalf("Resolve() error = %v", err)
@@ -92,20 +101,15 @@ agents:
 	if got, want := res.Skills.Source, filepath.Join(home, "homerepo", "skills"); got != want {
 		t.Errorf("Skills.Source = %q, want %q", got, want)
 	}
-	if !res.Skills.ShouldAutoSyncOnLaunch() {
-		t.Errorf("ShouldAutoSyncOnLaunch() = false, want true")
+	if !res.Skills.Enabled() {
+		t.Errorf("Skills.Enabled() = false, want true")
 	}
-	if len(res.Skills.Targets) != 3 {
-		t.Fatalf("len(Targets) = %d, want 3", len(res.Skills.Targets))
+	if want := []string{"higgsfield", "cloudflare"}; !reflect.DeepEqual(res.Skills.Ignore, want) {
+		t.Errorf("Skills.Ignore = %v, want %v", res.Skills.Ignore, want)
 	}
-	if got, want := res.Skills.Targets[1].Dir, filepath.Join(home, "custom-codex", "skills"); got != want {
-		t.Errorf("Targets[1].Dir = %q, want %q", got, want)
-	}
-	if res.Skills.Targets[2].IsEnabled() {
-		t.Errorf("Targets[2].IsEnabled() = true, want false")
-	}
-	if res.Runners["rex"].Detect != "command -v rex" {
-		t.Errorf("Runners[rex].Detect = %q", res.Runners["rex"].Detect)
+	dests, err := res.Skills.EffectiveDests()
+	if err != nil || !reflect.DeepEqual(dests, []string{".agents/skills", ".claude/skills"}) {
+		t.Errorf("EffectiveDests() = (%v, %v)", dests, err)
 	}
 	if got, want := res.Agents["myagent"].Binary, filepath.Join(home, "bin", "myagent"); got != want {
 		t.Errorf("Agents[myagent].Binary = %q, want %q", got, want)

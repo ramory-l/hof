@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -31,22 +32,23 @@ func (s stubExec) Run(_ context.Context, _, _ string, _ ...string) ([]byte, []by
 	return nil, nil, errors.New("not git")
 }
 
-func TestEndToEndSaveDiscoverLaunchManualAndSkillsSync(t *testing.T) {
+func TestEndToEndSaveLaunchMountIgnoreAndUnmount(t *testing.T) {
 	home := t.TempDir()
 	storeDir := filepath.Join(t.TempDir(), "store")
 	skillsSrc := filepath.Join(t.TempDir(), "skills-src")
-	skillsTarget := filepath.Join(t.TempDir(), "skills-dst")
 	targetRepo := t.TempDir()
 
-	if err := os.MkdirAll(filepath.Join(skillsSrc, "tdd"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(skillsSrc, "tdd", "SKILL.md"), []byte("---\nname: tdd\n---\n"), 0o644); err != nil {
-		t.Fatal(err)
+	for _, name := range []string{"tdd", "code-review", "higgsfield"} {
+		if err := os.MkdirAll(filepath.Join(skillsSrc, name), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(skillsSrc, name, "SKILL.md"), []byte("---\nname: "+name+"\n---\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
 	}
 
 	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
-	cfgYAML := "store_dir: " + storeDir + "\nskills:\n  source: " + skillsSrc + "\n  targets:\n    - name: test-agent\n      dir: " + skillsTarget + "\n"
+	cfgYAML := "store_dir: " + storeDir + "\nskills:\n  source: " + skillsSrc + "\n  ignore:\n    - higgsfield\n"
 	if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -76,40 +78,48 @@ func TestEndToEndSaveDiscoverLaunchManualAndSkillsSync(t *testing.T) {
 	if err := json.Unmarshal(saveOut.Bytes(), &saved); err != nil {
 		t.Fatalf("parse save json: %v", err)
 	}
-	if saved.ID == "" || saved.File == "" {
-		t.Fatalf("saved = %+v", saved)
-	}
 
-	// 2. Launch via manual runner (auto-syncs skills too!).
+	// 2. Launch via manual runner, ignoring code-review on top of global higgsfield ignore.
 	var launchOut bytes.Buffer
 	app.Stdout = &launchOut
-	if err := app.Run([]string{"-c", cfgPath, "launch", "--runner", "manual", "--file", saved.ID, "--json"}); err != nil {
-		t.Fatalf("launch error = %v", err)
+	if err := app.Run([]string{"-c", cfgPath, "launch", "--runner", "manual", "--file", saved.ID, "--ignore", "code-review", "--json"}); err != nil {
+		t.Fatalf("launch error = %v (stderr=%s)", err, errBuf.String())
 	}
 	var launched struct {
-		Runner   string            `json:"runner"`
-		Commands map[string]string `json:"commands"`
+		Runner        string            `json:"runner"`
+		Commands      map[string]string `json:"commands"`
+		UnmountCmd    string            `json:"unmount_cmd"`
+		MountedSkills struct {
+			Mounted []string `json:"mounted"`
+			Ignored []string `json:"ignored"`
+		} `json:"mounted_skills"`
 	}
 	if err := json.Unmarshal(launchOut.Bytes(), &launched); err != nil {
 		t.Fatalf("parse launch json: %v", err)
 	}
-	if launched.Runner != "manual" || !strings.Contains(launched.Commands["pi"], saved.File) {
+	if !reflect.DeepEqual(launched.MountedSkills.Mounted, []string{"tdd"}) {
+		t.Fatalf("Mounted = %v, want [tdd]", launched.MountedSkills.Mounted)
+	}
+	if !reflect.DeepEqual(launched.MountedSkills.Ignored, []string{"code-review", "higgsfield"}) {
+		t.Fatalf("Ignored = %v, want [code-review higgsfield]", launched.MountedSkills.Ignored)
+	}
+	if !strings.Contains(launched.Commands["pi"], saved.File) || launched.UnmountCmd == "" {
 		t.Fatalf("launched = %+v", launched)
 	}
 
-	// Verify auto-sync created the symlink in skillsTarget.
-	if _, err := os.Lstat(filepath.Join(skillsTarget, "tdd")); err != nil {
-		t.Fatalf("expected auto-synced skill symlink in %s: %v", skillsTarget, err)
+	// Verify skill exists inside targetRepo/.agents/skills/tdd.
+	if _, err := os.Stat(filepath.Join(targetRepo, ".agents", "skills", "tdd", "SKILL.md")); err != nil {
+		t.Fatalf("expected mounted skill in targetRepo: %v", err)
 	}
 
-	// 3. Clean skills target.
-	var cleanOut bytes.Buffer
-	app.Stdout = &cleanOut
-	if err := app.Run([]string{"-c", cfgPath, "skills", "clean", "--target", "test-agent", "--json"}); err != nil {
-		t.Fatalf("skills clean error = %v", err)
+	// 3. Unmount --all removes mounted skill cleanly.
+	var unmountOut bytes.Buffer
+	app.Stdout = &unmountOut
+	if err := app.Run([]string{"-c", cfgPath, "unmount", "--all", "--json"}); err != nil {
+		t.Fatalf("unmount --all error = %v", err)
 	}
-	if _, err := os.Lstat(filepath.Join(skillsTarget, "tdd")); !os.IsNotExist(err) {
-		t.Fatalf("expected symlink to be cleaned")
+	if _, err := os.Stat(filepath.Join(targetRepo, ".agents", "skills", "tdd")); !os.IsNotExist(err) {
+		t.Fatalf("expected tdd to be removed after unmount")
 	}
 }
 

@@ -32,6 +32,19 @@ type ExitError struct {
 
 func (e ExitError) Error() string { return fmt.Sprintf("exit status %d", e.Code) }
 
+// stringListFlag collects comma-separated and/or repeated flag values.
+type stringListFlag []string
+
+func (s *stringListFlag) String() string { return strings.Join(*s, ",") }
+func (s *stringListFlag) Set(val string) error {
+	for _, part := range strings.Split(val, ",") {
+		if t := strings.TrimSpace(part); t != "" {
+			*s = append(*s, t)
+		}
+	}
+	return nil
+}
+
 // App runs hof CLI commands.
 type App struct {
 	Build  BuildInfo
@@ -135,14 +148,18 @@ func (a *App) Run(args []string) error {
 		return a.runSave(ctx, cfg, cmdArgs)
 	case "launch":
 		return a.runLaunch(ctx, cfg, cmdArgs)
+	case "mount":
+		return a.runMount(ctx, cfg, cmdArgs)
+	case "unmount":
+		return a.runUnmount(ctx, cfg, cmdArgs)
+	case "mounts":
+		return a.runMounts(cfg, cmdArgs)
 	case "list", "ls":
 		return a.runList(cfg, cmdArgs)
 	case "show":
 		return a.runShow(cfg, cmdArgs)
 	case "clean":
 		return a.runClean(cfg, cmdArgs)
-	case "skills":
-		return a.runSkills(cfg, cmdArgs)
 	default:
 		return fmt.Errorf("unknown command %q (run `hof --help`)", cmd)
 	}
@@ -191,6 +208,10 @@ func (a *App) runDiscover(ctx context.Context, cfg config.Resolved, args []strin
 	fmt.Fprintln(out)
 	if res.Current.BBThreadID != "" {
 		fmt.Fprintf(out, "Thread:  @thread:%s\n", res.Current.BBThreadID)
+	}
+	if res.Skills != nil {
+		fmt.Fprintf(out, "Skills:  %d available from %s (mounted=%d, default_ignore=%d)\n",
+			len(res.Skills.Available), res.Skills.Source, len(res.Skills.Mounted), len(res.Skills.DefaultIgnore))
 	}
 	fmt.Fprintln(out, "\nRunners:")
 	for _, r := range res.Runners {
@@ -265,11 +286,6 @@ func (a *App) runSave(ctx context.Context, cfg config.Resolved, args []string) e
 	return nil
 }
 
-type launchEnvelope struct {
-	runner.LaunchResult
-	SkillsSync *skills.Report `json:"skills_sync,omitempty"`
-}
-
 func (a *App) runLaunch(ctx context.Context, cfg config.Resolved, args []string) error {
 	fs := newFlagSet("launch", a.stderr())
 	runnerID := fs.String("runner", "", "Runner ID (bb, zellij, tmux, manual, or custom runner from config)")
@@ -286,8 +302,11 @@ func (a *App) runLaunch(ctx context.Context, cfg config.Resolved, args []string)
 	reasoning := fs.String("reasoning-level", "", "BB reasoning level override")
 	permission := fs.String("permission-mode", "", "BB permission mode (accept-edits, auto, full)")
 	session := fs.String("session", "", "Zellij or tmux session name override")
-	noSync := fs.Bool("no-sync", false, "Skip automatic skills symlink sync before launch")
-	dryRun := fs.Bool("dry-run", false, "Preview launch command without executing")
+	var ignoreSkills, onlySkills stringListFlag
+	fs.Var(&ignoreSkills, "ignore", "Skills to ignore when mounting (comma-separated or repeatable)")
+	fs.Var(&onlySkills, "only", "Mount only these skills (comma-separated or repeatable)")
+	noSkills := fs.Bool("no-skills", false, "Skip mounting skills into the target project")
+	dryRun := fs.Bool("dry-run", false, "Preview launch command and skill mounts without modifying disk")
 	asJSON := fs.Bool("json", false, "Output JSON")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -296,16 +315,6 @@ func (a *App) runLaunch(ctx context.Context, cfg config.Resolved, args []string)
 	doc, err := store.Load(cfg.StoreDir, *fileRef)
 	if err != nil {
 		return err
-	}
-
-	var syncRep *skills.Report
-	if !*noSync && !*dryRun && cfg.Skills.ShouldAutoSyncOnLaunch() {
-		rep, err := skills.Sync(cfg.Skills, skills.Options{})
-		if err != nil {
-			fmt.Fprintf(a.stderr(), "hof: warning: skills auto-sync failed: %v\n", err)
-		} else {
-			syncRep = &rep
-		}
 	}
 
 	res, err := runner.Launch(ctx, a.exec(), cfg, runner.LaunchRequest{
@@ -323,6 +332,9 @@ func (a *App) runLaunch(ctx context.Context, cfg config.Resolved, args []string)
 		ReasoningLevel: *reasoning,
 		PermissionMode: *permission,
 		Session:        *session,
+		IgnoreSkills:   ignoreSkills,
+		OnlySkills:     onlySkills,
+		NoSkills:       *noSkills,
 		DryRun:         *dryRun,
 	})
 	if err != nil {
@@ -330,36 +342,166 @@ func (a *App) runLaunch(ctx context.Context, cfg config.Resolved, args []string)
 	}
 
 	if *asJSON {
-		return writeJSON(a.stdout(), launchEnvelope{
-			LaunchResult: res,
-			SkillsSync:   syncRep,
-		})
+		return writeJSON(a.stdout(), res)
 	}
 
 	out := a.stdout()
 	if res.DryRun {
 		fmt.Fprintf(out, "[dry-run] runner=%s target=%s\n", res.Runner, res.TargetDir)
 	} else {
-		fmt.Fprintf(out, "Launched via %s in %s\n", res.Runner, res.TargetDir)
+		fmt.Fprintf(out, "Launched via %s in %s\n", res.Runner, res.WorkDir)
 	}
 	if res.Ref != "" {
-		fmt.Fprintf(out, "Thread: %s\n", res.Ref)
+		fmt.Fprintf(out, "Thread:  %s\n", res.Ref)
+	}
+	if res.EnvironmentID != "" {
+		fmt.Fprintf(out, "Env:     %s (%s)\n", res.EnvironmentID, res.WorkDir)
 	}
 	if res.Agent != "" {
-		fmt.Fprintf(out, "Agent:  %s\n", res.Agent)
+		fmt.Fprintf(out, "Agent:   %s\n", res.Agent)
 	}
 	if res.Session != "" {
 		fmt.Fprintf(out, "Session: %s\n", res.Session)
 	}
-	fmt.Fprintf(out, "File:   %s\n", res.File)
+	if res.MountedSkills != nil {
+		fmt.Fprintf(out, "Skills:  mounted=%d ignored=%d skipped_existing=%d\n",
+			len(res.MountedSkills.Mounted), len(res.MountedSkills.Ignored), len(res.MountedSkills.SkippedExisting))
+	}
+	if res.UnmountCmd != "" {
+		fmt.Fprintf(out, "Cleanup: %s\n", res.UnmountCmd)
+	}
+	fmt.Fprintf(out, "File:    %s\n", res.File)
 	if res.Command != "" {
-		fmt.Fprintf(out, "Cmd:    %s\n", res.Command)
+		fmt.Fprintf(out, "Cmd:     %s\n", res.Command)
 	}
 	if len(res.Commands) > 0 {
 		fmt.Fprintln(out, "\nCommands:")
 		for k, v := range res.Commands {
 			fmt.Fprintf(out, "  [%s] %s\n", k, v)
 		}
+	}
+	return nil
+}
+
+func (a *App) runMount(ctx context.Context, cfg config.Resolved, args []string) error {
+	fs := newFlagSet("mount", a.stderr())
+	dir := fs.String("dir", "", "Target project directory (defaults to current working directory)")
+	var ignoreSkills, onlySkills stringListFlag
+	fs.Var(&ignoreSkills, "ignore", "Skills to ignore (comma-separated or repeatable)")
+	fs.Var(&onlySkills, "only", "Mount only these skills (comma-separated or repeatable)")
+	dryRun := fs.Bool("dry-run", false, "Preview mount changes without modifying disk")
+	asJSON := fs.Bool("json", false, "Output JSON")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() > 0 && *dir == "" {
+		*dir = fs.Arg(0)
+	}
+
+	target, err := runner.ResolveTarget(ctx, a.exec(), *dir)
+	if err != nil {
+		return err
+	}
+	rep, err := skills.Mount(cfg.Skills, target.Dir, skills.MountOptions{
+		Ignore:   ignoreSkills,
+		Only:     onlySkills,
+		StateDir: cfg.StoreDir,
+		DryRun:   *dryRun,
+	})
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		return writeJSON(a.stdout(), rep)
+	}
+	out := a.stdout()
+	fmt.Fprintf(out, "Mounted %d skill(s) into %s (%s)\n", len(rep.Mounted), rep.TargetDir, strings.Join(rep.Dests, ", "))
+	if len(rep.Ignored) > 0 {
+		fmt.Fprintf(out, "  ignored: %s\n", strings.Join(rep.Ignored, ", "))
+	}
+	if len(rep.SkippedExisting) > 0 {
+		fmt.Fprintf(out, "  skipped existing (project-owned): %s\n", strings.Join(rep.SkippedExisting, ", "))
+	}
+	if len(rep.Removed) > 0 {
+		fmt.Fprintf(out, "  removed stale: %s\n", strings.Join(rep.Removed, ", "))
+	}
+	return nil
+}
+
+func (a *App) runUnmount(ctx context.Context, cfg config.Resolved, args []string) error {
+	fs := newFlagSet("unmount", a.stderr())
+	dir := fs.String("dir", "", "Target project directory (defaults to current working directory)")
+	all := fs.Bool("all", false, "Unmount hof-managed skills from all tracked directories")
+	dryRun := fs.Bool("dry-run", false, "Preview removals without modifying disk")
+	asJSON := fs.Bool("json", false, "Output JSON")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() > 0 && *dir == "" {
+		*dir = fs.Arg(0)
+	}
+
+	if *all {
+		reports, err := skills.UnmountAll(cfg.Skills, cfg.StoreDir, *dryRun)
+		if err != nil {
+			return err
+		}
+		if *asJSON {
+			if reports == nil {
+				reports = []skills.UnmountReport{}
+			}
+			return writeJSON(a.stdout(), reports)
+		}
+		if len(reports) == 0 {
+			fmt.Fprintln(a.stdout(), "No active skill mounts.")
+			return nil
+		}
+		for _, r := range reports {
+			fmt.Fprintf(a.stdout(), "%s: removed %d skill(s)\n", r.TargetDir, len(r.Removed))
+		}
+		return nil
+	}
+
+	target, err := runner.ResolveTarget(ctx, a.exec(), *dir)
+	if err != nil {
+		return err
+	}
+	rep, err := skills.Unmount(cfg.Skills, target.Dir, skills.UnmountOptions{
+		StateDir: cfg.StoreDir,
+		DryRun:   *dryRun,
+	})
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		return writeJSON(a.stdout(), rep)
+	}
+	fmt.Fprintf(a.stdout(), "Unmounted %d skill(s) from %s\n", len(rep.Removed), rep.TargetDir)
+	return nil
+}
+
+func (a *App) runMounts(cfg config.Resolved, args []string) error {
+	fs := newFlagSet("mounts", a.stderr())
+	asJSON := fs.Bool("json", false, "Output JSON")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	records, err := skills.ListMounts(cfg.StoreDir)
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		if records == nil {
+			records = []skills.MountRecord{}
+		}
+		return writeJSON(a.stdout(), records)
+	}
+	if len(records) == 0 {
+		fmt.Fprintln(a.stdout(), "No active skill mounts.")
+		return nil
+	}
+	for _, r := range records {
+		fmt.Fprintf(a.stdout(), "%s  (%d skills, mounted %s)\n", r.TargetDir, len(r.Skills), r.MountedAt.Format(time.RFC3339))
 	}
 	return nil
 }
@@ -462,70 +604,6 @@ func (a *App) runClean(cfg config.Resolved, args []string) error {
 	return nil
 }
 
-func (a *App) runSkills(cfg config.Resolved, args []string) error {
-	if len(args) == 0 {
-		return errors.New("usage: hof skills <sync|status|clean> [options]")
-	}
-	sub := args[0]
-	subArgs := args[1:]
-
-	fs := newFlagSet("skills "+sub, a.stderr())
-	target := fs.String("target", "", "Limit operation to one named target from config")
-	dryRun := fs.Bool("dry-run", false, "Preview symlink changes without modifying disk")
-	asJSON := fs.Bool("json", false, "Output JSON")
-	if err := fs.Parse(subArgs); err != nil {
-		return err
-	}
-
-	opts := skills.Options{
-		TargetFilter: *target,
-		DryRun:       *dryRun,
-	}
-
-	var (
-		rep skills.Report
-		err error
-	)
-	switch sub {
-	case "sync":
-		rep, err = skills.Sync(cfg.Skills, opts)
-	case "status":
-		rep, err = skills.Status(cfg.Skills, opts)
-	case "clean":
-		rep, err = skills.Clean(cfg.Skills, opts)
-	default:
-		return fmt.Errorf("unknown skills subcommand %q (expected sync, status, or clean)", sub)
-	}
-	if err != nil {
-		return err
-	}
-	if *asJSON {
-		return writeJSON(a.stdout(), rep)
-	}
-
-	out := a.stdout()
-	fmt.Fprintf(out, "Source: %s (%d skills)\n", rep.Source, len(rep.Skills))
-	for _, t := range rep.Targets {
-		state := "enabled"
-		if !t.Enabled {
-			state = "disabled"
-		}
-		fmt.Fprintf(out, "  %-10s (%s) %s\n", t.Name, state, t.Dir)
-		switch sub {
-		case "sync":
-			fmt.Fprintf(out, "    linked=%d ok=%d pruned=%d conflicts=%d\n", len(t.Linked), len(t.OK), len(t.Pruned), len(t.Conflicts))
-		case "status":
-			fmt.Fprintf(out, "    ok=%d missing=%d stale=%d conflicts=%d\n", len(t.OK), len(t.Missing), len(t.Stale), len(t.Conflicts))
-		case "clean":
-			fmt.Fprintf(out, "    removed=%d\n", len(t.Pruned))
-		}
-		if len(t.Conflicts) > 0 {
-			fmt.Fprintf(out, "    conflicts: %s\n", strings.Join(t.Conflicts, ", "))
-		}
-	}
-	return nil
-}
-
 func newFlagSet(name string, errOut io.Writer) *flag.FlagSet {
 	fs := flag.NewFlagSet("hof "+name, flag.ContinueOnError)
 	fs.SetOutput(errOut)
@@ -540,22 +618,33 @@ func writeJSON(w io.Writer, v any) error {
 }
 
 func (a *App) printUsage() {
-	fmt.Fprint(a.stdout(), `hof - universal session handoff and skill symlink CLI
+	fmt.Fprint(a.stdout(), `hof - universal session handoff CLI with on-demand project skill mounting
 
 Usage:
   hof [-c <config.yaml>] <command> [options]
 
 Commands:
   discover [--dir <path>] [--json]
-      Inspect target directory, available runners (bb, zellij, tmux, custom, manual),
-      and installed CLI coding agents.
+      Inspect target directory, configured skills, available runners
+      (bb, zellij, tmux, custom, manual), and installed CLI coding agents.
 
   save [--dir <path>] [--title <title>] [--from-file <path|->] [--json]
       Save a handoff Markdown document with frontmatter into store_dir ($TMPDIR/hof).
 
   launch --runner <id> --file <id-or-path> [options] [--json]
-      Launch a new session in the target directory via the selected runner.
-      Auto-syncs configured skill symlinks unless --no-sync is set.
+      Mount filtered skills into the target project (or fresh BB worktree)
+      and launch a new session via the selected runner.
+      Skill filters: --ignore a,b | --only a,b | --no-skills
+
+  mount [--dir <path>] [--ignore a,b] [--only a,b] [--dry-run] [--json]
+      Mount filtered skills from skills.source into <dir>/.agents/skills/
+      (hidden via git info/exclude).
+
+  unmount [--dir <path>] [--all] [--dry-run] [--json]
+      Remove hof-mounted skills and git exclude entries from <dir> (or all tracked mounts).
+
+  mounts [--json]
+      List active project directories with hof-mounted skills.
 
   list [--limit <n>] [--json]
       List saved handoff documents (newest first).
@@ -565,9 +654,6 @@ Commands:
 
   clean [--older-than <7d>] [--dry-run] [--json]
       Remove old temporary handoff documents.
-
-  skills <sync|status|clean> [--target <name>] [--dry-run] [--json]
-      Manage universal symlinks from skills.source into configured target directories.
 
   version
       Print hof version.
