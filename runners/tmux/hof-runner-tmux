@@ -1,0 +1,109 @@
+#!/usr/bin/env python3
+"""Official hof runner plugin for tmux."""
+
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+
+
+def run_cmd(args, cwd=None):
+    return subprocess.run(args, cwd=cwd, capture_output=True, text=True)
+
+
+def sanitize(name):
+    cleaned = re.sub(r"[^a-z0-9_-]+", "-", name.lower()).strip("-")
+    return cleaned or "session"
+
+
+def handle_status(_req):
+    bin_path = shutil.which("tmux")
+    in_session = bool(os.environ.get("TMUX", "").strip())
+    base = {
+        "available": bool(bin_path),
+        "active": in_session,
+        "description": "Open a new tmux window or detached session running a CLI coding agent",
+        "needs_agent": True,
+    }
+    if not bin_path:
+        base["reason"] = "tmux binary not found on PATH"
+    else:
+        base["options"] = [{"name": "session", "description": "tmux session name when launching outside tmux"}]
+        base["meta"] = {"in_session": in_session}
+    return base
+
+
+def handle_prepare(_req):
+    return {}
+
+
+def handle_launch(req):
+    bin_path = shutil.which("tmux")
+    if not bin_path:
+        raise RuntimeError("tmux binary not found on PATH")
+
+    agent_cmd = req.get("agent_cmd") or []
+    if not agent_cmd:
+        raise RuntimeError("tmux runner requires an agent command")
+
+    work_dir = req.get("work_dir") or req.get("dir") or os.getcwd()
+    title = (req.get("title") or os.path.basename(work_dir) or "handoff").strip()
+    opts = req.get("options") or {}
+    session = (opts.get("session") or "").strip()
+    in_session = bool(os.environ.get("TMUX", "").strip())
+    dry_run = bool(req.get("dry_run"))
+
+    if in_session and not session:
+        args = [bin_path, "new-window", "-c", work_dir, "-n", title, "--", *agent_cmd]
+    else:
+        if not session:
+            session = "hof-" + sanitize(os.path.basename(work_dir))
+        args = [bin_path, "new-session", "-d", "-s", session, "-c", work_dir, "--", *agent_cmd]
+
+    cmd_str = " ".join(shlex.quote(a) for a in args)
+    if dry_run:
+        return {"session": session, "command": cmd_str}
+
+    res = run_cmd(args, cwd=work_dir)
+    if res.returncode != 0:
+        detail = (res.stderr or res.stdout).strip() or f"exit status {res.returncode}"
+        raise RuntimeError(f"tmux launch failed: {detail}")
+
+    return {
+        "session": session,
+        "command": cmd_str,
+        "output": res.stdout.strip(),
+    }
+
+
+def main():
+    if len(sys.argv) < 2:
+        sys.stderr.write("usage: hof-runner-tmux <status|prepare|launch>\n")
+        sys.exit(2)
+
+    sub = sys.argv[1]
+    raw = sys.stdin.read().strip()
+    req = json.loads(raw) if raw else {}
+
+    try:
+        if sub == "status":
+            out = handle_status(req)
+        elif sub == "prepare":
+            out = handle_prepare(req)
+        elif sub == "launch":
+            out = handle_launch(req)
+        else:
+            raise RuntimeError(f"unknown subcommand: {sub}")
+    except Exception as exc:
+        sys.stderr.write(f"{exc}\n")
+        sys.exit(1)
+
+    json.dump(out, sys.stdout)
+    sys.stdout.write("\n")
+
+
+if __name__ == "__main__":
+    main()

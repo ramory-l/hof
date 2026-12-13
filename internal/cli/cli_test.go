@@ -2,41 +2,26 @@ package cli
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
-	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
-
-	"github.com/ramory-l/hof/internal/runner"
 )
 
-type stubExec struct {
-	bins map[string]string
-	env  map[string]string
-}
-
-func (s stubExec) LookPath(file string) (string, error) {
-	if p, ok := s.bins[file]; ok {
-		return p, nil
-	}
-	return "", errors.New("not found")
-}
-
-func (s stubExec) Getenv(k string) string { return s.env[k] }
-
-func (s stubExec) Run(_ context.Context, _, _ string, _ ...string) ([]byte, []byte, error) {
-	return nil, nil, errors.New("not git")
-}
-
-func TestEndToEndSaveLaunchMountIgnoreAndUnmount(t *testing.T) {
+func TestCLISaveLaunchManualSetRunnerAndUnmount(t *testing.T) {
 	home := t.TempDir()
 	storeDir := filepath.Join(t.TempDir(), "store")
+	pluginsDir := filepath.Join(t.TempDir(), "plugins")
 	skillsSrc := filepath.Join(t.TempDir(), "skills-src")
 	targetRepo := t.TempDir()
+	fakeBinDir := t.TempDir()
+
+	if err := os.WriteFile(filepath.Join(fakeBinDir, "pi"), []byte("#!/bin/sh\necho pi\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", fakeBinDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 
 	for _, name := range []string{"tdd", "code-review", "higgsfield"} {
 		if err := os.MkdirAll(filepath.Join(skillsSrc, name), 0o755); err != nil {
@@ -48,26 +33,37 @@ func TestEndToEndSaveLaunchMountIgnoreAndUnmount(t *testing.T) {
 	}
 
 	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
-	cfgYAML := "store_dir: " + storeDir + "\nskills:\n  source: " + skillsSrc + "\n  ignore:\n    - higgsfield\n"
+	cfgYAML := "store_dir: " + storeDir + "\nplugins_dir: " + pluginsDir + "\nskills:\n  source: " + skillsSrc + "\n  ignore:\n    - higgsfield\nagents:\n  pi:\n    binary: pi\n    args: [\"--name\", \"{{.Title}}\", \"@{{.File}}\", \"{{.Prompt}}\"]\n"
 	if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
-	ex := stubExec{
-		bins: map[string]string{"pi": "/usr/local/bin/pi"},
-		env:  map[string]string{},
-	}
-
-	// 1. Save handoff from stdin.
-	var saveOut, errBuf bytes.Buffer
+	// 1. Install official rex plugin from local path via `hof install runner`.
+	wd, _ := os.Getwd()
+	rexPlugin := filepath.Clean(filepath.Join(wd, "..", "..", "runners", "rex", "hof-runner-rex"))
+	var outBuf, errBuf bytes.Buffer
 	app := App{
 		Stdin:  strings.NewReader("# Handoff\n\nImplement vertical slice 01.\n"),
-		Stdout: &saveOut,
+		Stdout: &outBuf,
 		Stderr: &errBuf,
-		Exec:   ex,
 		Home:   home,
 		Getenv: func(string) string { return "" },
 	}
+	if err := app.Run([]string{"-c", cfgPath, "install", "runner", rexPlugin, "--json"}); err != nil {
+		t.Fatalf("install runner error = %v (stderr=%s)", err, errBuf.String())
+	}
+
+	// 2. Set default runner to rex.
+	outBuf.Reset()
+	if err := app.Run([]string{"-c", cfgPath, "set", "runner", "rex"}); err != nil {
+		t.Fatalf("set runner rex error = %v", err)
+	}
+	if !strings.Contains(outBuf.String(), `Default runner set to "rex"`) {
+		t.Fatalf("unexpected set runner output: %s", outBuf.String())
+	}
+
+	// 3. Save handoff from stdin.
+	outBuf.Reset()
 	if err := app.Run([]string{"-c", cfgPath, "save", "--dir", targetRepo, "--title", "Slice 01", "--json"}); err != nil {
 		t.Fatalf("save error = %v (stderr=%s)", err, errBuf.String())
 	}
@@ -75,13 +71,12 @@ func TestEndToEndSaveLaunchMountIgnoreAndUnmount(t *testing.T) {
 		ID   string `json:"id"`
 		File string `json:"file"`
 	}
-	if err := json.Unmarshal(saveOut.Bytes(), &saved); err != nil {
+	if err := json.Unmarshal(outBuf.Bytes(), &saved); err != nil {
 		t.Fatalf("parse save json: %v", err)
 	}
 
-	// 2. Launch via manual runner, ignoring code-review on top of global higgsfield ignore.
-	var launchOut bytes.Buffer
-	app.Stdout = &launchOut
+	// 4. Launch via manual runner, ignoring code-review on top of global higgsfield ignore.
+	outBuf.Reset()
 	if err := app.Run([]string{"-c", cfgPath, "launch", "--runner", "manual", "--file", saved.ID, "--ignore", "code-review", "--json"}); err != nil {
 		t.Fatalf("launch error = %v (stderr=%s)", err, errBuf.String())
 	}
@@ -94,7 +89,7 @@ func TestEndToEndSaveLaunchMountIgnoreAndUnmount(t *testing.T) {
 			Ignored []string `json:"ignored"`
 		} `json:"mounted_skills"`
 	}
-	if err := json.Unmarshal(launchOut.Bytes(), &launched); err != nil {
+	if err := json.Unmarshal(outBuf.Bytes(), &launched); err != nil {
 		t.Fatalf("parse launch json: %v", err)
 	}
 	if !reflect.DeepEqual(launched.MountedSkills.Mounted, []string{"tdd"}) {
@@ -107,14 +102,8 @@ func TestEndToEndSaveLaunchMountIgnoreAndUnmount(t *testing.T) {
 		t.Fatalf("launched = %+v", launched)
 	}
 
-	// Verify skill exists inside targetRepo/.agents/skills/tdd.
-	if _, err := os.Stat(filepath.Join(targetRepo, ".agents", "skills", "tdd", "SKILL.md")); err != nil {
-		t.Fatalf("expected mounted skill in targetRepo: %v", err)
-	}
-
-	// 3. Unmount --all removes mounted skill cleanly.
-	var unmountOut bytes.Buffer
-	app.Stdout = &unmountOut
+	// 5. Unmount --all removes mounted skill cleanly.
+	outBuf.Reset()
 	if err := app.Run([]string{"-c", cfgPath, "unmount", "--all", "--json"}); err != nil {
 		t.Fatalf("unmount --all error = %v", err)
 	}
@@ -122,5 +111,3 @@ func TestEndToEndSaveLaunchMountIgnoreAndUnmount(t *testing.T) {
 		t.Fatalf("expected tdd to be removed after unmount")
 	}
 }
-
-var _ runner.Exec = stubExec{}

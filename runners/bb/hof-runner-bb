@@ -1,0 +1,351 @@
+#!/usr/bin/env python3
+"""Official hof runner plugin for BB (agentic IDE)."""
+
+import json
+import os
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+
+
+def run_cmd(args):
+    return subprocess.run(args, capture_output=True, text=True)
+
+
+def canonical(path):
+    try:
+        return os.path.realpath(path)
+    except OSError:
+        return os.path.abspath(path)
+
+
+def match_project(bb_bin, target_dir):
+    res = run_cmd([bb_bin, "project", "list", "--json"])
+    if res.returncode != 0:
+        return None
+    try:
+        projects = json.loads(res.stdout)
+    except json.JSONDecodeError:
+        return None
+
+    want = canonical(target_dir)
+    for proj in projects:
+        for src in proj.get("sources") or []:
+            p = src.get("path") or ""
+            if p and canonical(p) == want:
+                return proj
+
+    best = None
+    best_len = -1
+    for proj in projects:
+        for src in proj.get("sources") or []:
+            p = src.get("path") or ""
+            if not p:
+                continue
+            sc = canonical(p)
+            try:
+                rel = os.path.relpath(want, sc)
+            except ValueError:
+                continue
+            if rel != ".." and not rel.startswith(".." + os.sep):
+                if len(sc) > best_len:
+                    best = proj
+                    best_len = len(sc)
+    return best
+
+
+def list_providers(bb_bin):
+    res = run_cmd([bb_bin, "provider", "list", "--json"])
+    if res.returncode != 0:
+        return []
+    try:
+        items = json.loads(res.stdout)
+    except json.JSONDecodeError:
+        return []
+    return [p["id"] for p in items if isinstance(p, dict) and p.get("available") and p.get("id")]
+
+
+def handle_status(req):
+    bb_bin = shutil.which("bb")
+    in_bb = bool(os.environ.get("BB_THREAD_ID", "").strip())
+    base = {
+        "available": False,
+        "active": in_bb,
+        "description": "Spawn a new BB thread in the target project",
+        "needs_agent": False,
+    }
+    if not bb_bin:
+        base["reason"] = "bb binary not found on PATH"
+        return base
+
+    st = run_cmd([bb_bin, "status", "--json"])
+    if st.returncode != 0:
+        detail = (st.stderr or st.stdout).strip() or "bb daemon unavailable"
+        base["reason"] = detail
+        return base
+
+    target_dir = req.get("dir") or os.getcwd()
+    is_git = bool(req.get("is_git", True))
+    proj = match_project(bb_bin, target_dir)
+    providers = list_providers(bb_bin)
+
+    modes = ["root", "child"] if in_bb else ["root"]
+    default_env = "worktree" if is_git else "checkout"
+
+    base["available"] = True
+    base["options"] = [
+        {
+            "name": "env",
+            "description": "BB environment mode",
+            "default": default_env,
+            "choices": ["worktree", "checkout"],
+        },
+        {
+            "name": "mode",
+            "description": "Thread parenting mode",
+            "default": "root",
+            "choices": modes,
+        },
+        {
+            "name": "provider",
+            "description": "BB provider override",
+            "choices": providers,
+        },
+        {
+            "name": "model",
+            "description": "Model override (optional)",
+        },
+        {
+            "name": "base_branch",
+            "description": "Base branch for worktree mode (optional)",
+        },
+    ]
+    base["meta"] = {
+        "project_id": proj.get("id") if proj else "",
+        "project_name": proj.get("name") if proj else "",
+        "providers": providers,
+        "bb_thread_id": os.environ.get("BB_THREAD_ID", "").strip(),
+    }
+    return base
+
+
+def handle_prepare(req):
+    bb_bin = shutil.which("bb")
+    if not bb_bin:
+        raise RuntimeError("bb binary not found on PATH")
+
+    target_dir = req.get("dir") or os.getcwd()
+    is_git = bool(req.get("is_git", False))
+    title = (req.get("title") or "").strip()
+    opts = req.get("options") or {}
+    dry_run = bool(req.get("dry_run"))
+
+    project_id = (opts.get("project") or "").strip()
+    if not project_id:
+        proj = match_project(bb_bin, target_dir)
+        if proj:
+            project_id = proj.get("id") or ""
+    if not project_id:
+        name = os.path.basename(target_dir)
+        raise RuntimeError(
+            f"no BB project matches {target_dir}: register it with "
+            f"`bb project create --name {shlex.quote(name)} --root {shlex.quote(target_dir)}` "
+            f"or pass --opt project=<id>"
+        )
+
+    env_mode = (opts.get("env") or ("worktree" if is_git else "checkout")).strip()
+    if env_mode not in ("worktree", "checkout"):
+        raise RuntimeError(f"invalid env option {env_mode!r} (expected worktree or checkout)")
+
+    if env_mode == "checkout":
+        return {
+            "work_dir": target_dir,
+            "state": {
+                "project_id": project_id,
+                "env_id": target_dir,
+                "env_mode": "checkout",
+            },
+        }
+
+    base_branch = (opts.get("base_branch") or "").strip()
+    branch_spec = {"kind": "named", "name": base_branch} if base_branch else {"kind": "default"}
+    inputs_json = json.dumps({"branch": branch_spec, "folders": []}, separators=(",", ":"))
+
+    create_args = [
+        bb_bin, "environment", "create",
+        "--json",
+        "--project", project_id,
+        "--provider", "git-worktree",
+        "--inputs", inputs_json,
+    ]
+    if title:
+        create_args.extend(["--name", title])
+    cmd_str = " ".join(shlex.quote(a) for a in create_args)
+
+    if dry_run:
+        return {
+            "command": cmd_str,
+            "state": {
+                "project_id": project_id,
+                "env_id": "<created-worktree-env-id>",
+                "env_mode": "worktree",
+            },
+        }
+
+    res = run_cmd(create_args)
+    if res.returncode != 0:
+        detail = (res.stderr or res.stdout).strip() or f"exit status {res.returncode}"
+        raise RuntimeError(f"bb environment create failed: {detail}")
+
+    data = json.loads(res.stdout)
+    env_obj = data.get("environment") if isinstance(data.get("environment"), dict) else data
+    env_id = env_obj.get("id") or ""
+    env_path = env_obj.get("path") or ""
+    if not env_id or not env_path:
+        raise RuntimeError(f"bb environment create missing id or path: {res.stdout.strip()}")
+
+    return {
+        "work_dir": env_path,
+        "environment_id": env_id,
+        "command": cmd_str,
+        "state": {
+            "project_id": project_id,
+            "env_id": env_id,
+            "env_mode": "worktree",
+        },
+    }
+
+
+def extract_thread_id(raw):
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError:
+        return ""
+    if not isinstance(data, dict):
+        return ""
+    if data.get("id"):
+        return str(data["id"])
+    if data.get("threadId"):
+        return str(data["threadId"])
+    th = data.get("thread")
+    if isinstance(th, dict) and th.get("id"):
+        return str(th["id"])
+    return ""
+
+
+def handle_launch(req):
+    bb_bin = shutil.which("bb")
+    if not bb_bin:
+        raise RuntimeError("bb binary not found on PATH")
+
+    opts = req.get("options") or {}
+    state = req.get("state") or {}
+    dry_run = bool(req.get("dry_run"))
+
+    project_id = (state.get("project_id") or opts.get("project") or "").strip()
+    env_id = (state.get("env_id") or req.get("work_dir") or req.get("dir") or "").strip()
+    if not project_id:
+        raise RuntimeError("bb launch missing project_id from prepare stage")
+
+    mode = (opts.get("mode") or "root").strip()
+    if mode not in ("root", "child"):
+        raise RuntimeError(f"invalid mode option {mode!r} (expected root or child)")
+    if mode == "child" and not os.environ.get("BB_THREAD_ID", "").strip():
+        raise RuntimeError("--opt mode=child requires running inside an active BB thread")
+
+    source_thread = (req.get("source_thread") or os.environ.get("BB_THREAD_ID", "")).strip()
+    body = req.get("body") or ""
+    prompt_file = req.get("file") or ""
+    temp_prompt = None
+
+    if not dry_run and source_thread and f"@thread:{source_thread}" not in body:
+        fd, temp_prompt = tempfile.mkstemp(prefix="hof-bb-prompt-", suffix=".md")
+        try:
+            content = f"Continue from @thread:{source_thread}\n\n{body.lstrip()}"
+            if not content.endswith("\n"):
+                content += "\n"
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(content)
+            prompt_file = temp_prompt
+        except Exception:
+            if temp_prompt and os.path.exists(temp_prompt):
+                os.remove(temp_prompt)
+            raise
+
+    try:
+        args = [
+            bb_bin, "thread", "spawn",
+            "--json",
+            "--project", project_id,
+            "--environment", env_id,
+            "--prompt-file", prompt_file,
+        ]
+        title = (req.get("title") or "").strip()
+        if title:
+            args.extend(["--title", title])
+        if mode == "child":
+            args.append("--parent-self")
+        for opt_key, flag in (
+            ("provider", "--provider"),
+            ("model", "--model"),
+            ("reasoning_level", "--reasoning-level"),
+            ("permission_mode", "--permission-mode"),
+        ):
+            val = (opts.get(opt_key) or "").strip()
+            if val:
+                args.extend([flag, val])
+
+        cmd_str = " ".join(shlex.quote(a) for a in args)
+        if dry_run:
+            return {"command": cmd_str}
+
+        res = run_cmd(args)
+        if res.returncode != 0:
+            detail = (res.stderr or res.stdout).strip() or f"exit status {res.returncode}"
+            raise RuntimeError(f"bb thread spawn failed: {detail}")
+
+        tid = extract_thread_id(res.stdout)
+        return {
+            "thread_id": tid,
+            "ref": f"@thread:{tid}" if tid else "",
+            "command": cmd_str,
+            "output": res.stdout.strip(),
+        }
+    finally:
+        if temp_prompt and os.path.exists(temp_prompt):
+            try:
+                os.remove(temp_prompt)
+            except OSError:
+                pass
+
+
+def main():
+    if len(sys.argv) < 2:
+        sys.stderr.write("usage: hof-runner-bb <status|prepare|launch>\n")
+        sys.exit(2)
+
+    sub = sys.argv[1]
+    raw = sys.stdin.read().strip()
+    req = json.loads(raw) if raw else {}
+
+    try:
+        if sub == "status":
+            out = handle_status(req)
+        elif sub == "prepare":
+            out = handle_prepare(req)
+        elif sub == "launch":
+            out = handle_launch(req)
+        else:
+            raise RuntimeError(f"unknown subcommand: {sub}")
+    except Exception as exc:
+        sys.stderr.write(f"{exc}\n")
+        sys.exit(1)
+
+    json.dump(out, sys.stdout)
+    sys.stdout.write("\n")
+
+
+if __name__ == "__main__":
+    main()

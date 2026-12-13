@@ -1,0 +1,127 @@
+#!/usr/bin/env python3
+"""Official hof runner plugin for Zellij."""
+
+import json
+import os
+import shlex
+import shutil
+import subprocess
+import sys
+
+
+def run_cmd(args, cwd=None):
+    return subprocess.run(args, cwd=cwd, capture_output=True, text=True)
+
+
+def list_sessions(bin_path):
+    res = run_cmd([bin_path, "list-sessions", "--short", "--no-formatting"])
+    if res.returncode != 0:
+        return []
+    return [line.strip() for line in res.stdout.splitlines() if line.strip()]
+
+
+def handle_status(_req):
+    bin_path = shutil.which("zellij")
+    in_session = bool(os.environ.get("ZELLIJ", "").strip())
+    base = {
+        "available": False,
+        "active": in_session,
+        "description": "Open a new Zellij tab running a CLI coding agent",
+        "needs_agent": True,
+    }
+    if not bin_path:
+        base["reason"] = "zellij binary not found on PATH"
+        return base
+
+    sessions = list_sessions(bin_path)
+    base["available"] = in_session or len(sessions) > 0
+    if not base["available"]:
+        base["reason"] = "zellij is installed, but no active Zellij session was found"
+    base["options"] = [
+        {
+            "name": "session",
+            "description": "Target Zellij session name (optional when inside Zellij or only one session exists)",
+            "choices": sessions,
+        }
+    ]
+    base["meta"] = {"in_session": in_session, "sessions": sessions}
+    return base
+
+
+def handle_prepare(_req):
+    return {}
+
+
+def handle_launch(req):
+    bin_path = shutil.which("zellij")
+    if not bin_path:
+        raise RuntimeError("zellij binary not found on PATH")
+
+    agent_cmd = req.get("agent_cmd") or []
+    if not agent_cmd:
+        raise RuntimeError("zellij runner requires an agent command")
+
+    work_dir = req.get("work_dir") or req.get("dir") or os.getcwd()
+    title = (req.get("title") or os.path.basename(work_dir) or "handoff").strip()
+    opts = req.get("options") or {}
+    session = (opts.get("session") or "").strip()
+    in_session = bool(os.environ.get("ZELLIJ", "").strip())
+    dry_run = bool(req.get("dry_run"))
+
+    args = [bin_path]
+    if not in_session:
+        if not session:
+            sessions = list_sessions(bin_path)
+            if len(sessions) == 1:
+                session = sessions[0]
+            elif len(sessions) > 1:
+                raise RuntimeError(f"multiple Zellij sessions active ({', '.join(sessions)}); pass --opt session=<name>")
+            else:
+                raise RuntimeError("no active Zellij session found; start Zellij first or use --runner manual")
+        args.extend(["--session", session])
+
+    args.extend(["action", "new-tab", "--cwd", work_dir, "--name", title, "--", *agent_cmd])
+    cmd_str = " ".join(shlex.quote(a) for a in args)
+    if dry_run:
+        return {"session": session, "command": cmd_str}
+
+    res = run_cmd(args, cwd=work_dir)
+    if res.returncode != 0:
+        detail = (res.stderr or res.stdout).strip() or f"exit status {res.returncode}"
+        raise RuntimeError(f"zellij launch failed: {detail}")
+
+    return {
+        "session": session,
+        "command": cmd_str,
+        "output": res.stdout.strip(),
+    }
+
+
+def main():
+    if len(sys.argv) < 2:
+        sys.stderr.write("usage: hof-runner-zellij <status|prepare|launch>\n")
+        sys.exit(2)
+
+    sub = sys.argv[1]
+    raw = sys.stdin.read().strip()
+    req = json.loads(raw) if raw else {}
+
+    try:
+        if sub == "status":
+            out = handle_status(req)
+        elif sub == "prepare":
+            out = handle_prepare(req)
+        elif sub == "launch":
+            out = handle_launch(req)
+        else:
+            raise RuntimeError(f"unknown subcommand: {sub}")
+    except Exception as exc:
+        sys.stderr.write(f"{exc}\n")
+        sys.exit(1)
+
+    json.dump(out, sys.stdout)
+    sys.stdout.write("\n")
+
+
+if __name__ == "__main__":
+    main()

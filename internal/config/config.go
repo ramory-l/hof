@@ -13,20 +13,25 @@ import (
 // DefaultSkillDest is the standard relative skill directory inside a target project.
 const DefaultSkillDest = ".agents/skills"
 
+// DefaultRunnerAuto selects the currently active runner (or sole available runner).
+const DefaultRunnerAuto = "auto"
+
 // Config represents ~/.config/hof/config.yaml.
 type Config struct {
-	StoreDir string                `yaml:"store_dir"`
-	Skills   SkillsConfig          `yaml:"skills"`
-	Runners  map[string]RunnerSpec `yaml:"runners"`
-	Agents   map[string]AgentSpec  `yaml:"agents"`
+	DefaultRunner string               `yaml:"default_runner,omitempty"`
+	StoreDir      string               `yaml:"store_dir,omitempty"`
+	PluginsDir    string               `yaml:"plugins_dir,omitempty"`
+	RegistryRepo  string               `yaml:"registry_repo,omitempty"`
+	Skills        SkillsConfig         `yaml:"skills,omitempty"`
+	Agents        map[string]AgentSpec `yaml:"agents,omitempty"`
 }
 
 // SkillsConfig defines the master skills directory, relative destination
 // directories inside each target project, and default ignored skills.
 type SkillsConfig struct {
-	Source string   `yaml:"source"`
-	Dests  []string `yaml:"dests"`
-	Ignore []string `yaml:"ignore"`
+	Source string   `yaml:"source,omitempty"`
+	Dests  []string `yaml:"dests,omitempty"`
+	Ignore []string `yaml:"ignore,omitempty"`
 }
 
 // Enabled reports whether a master skills source directory is configured.
@@ -61,14 +66,7 @@ func (s SkillsConfig) EffectiveDests() ([]string, error) {
 	return out, nil
 }
 
-// RunnerSpec defines a custom launch runner in config.yaml.
-type RunnerSpec struct {
-	Description string `yaml:"description"`
-	Detect      string `yaml:"detect"`
-	Launch      string `yaml:"launch"`
-}
-
-// AgentSpec defines or overrides a CLI coding agent used by terminal runners.
+// AgentSpec defines a CLI coding agent passed to terminal runner plugins and `manual`.
 type AgentSpec struct {
 	Binary string   `yaml:"binary"`
 	Args   []string `yaml:"args"`
@@ -82,22 +80,27 @@ type Options struct {
 	Getenv     func(string) string
 }
 
-// Resolved contains the effective configuration and the path it was loaded from.
+// Resolved contains the effective configuration and paths.
 type Resolved struct {
-	ConfigPath string
-	StoreDir   string
-	Skills     SkillsConfig
-	Runners    map[string]RunnerSpec
-	Agents     map[string]AgentSpec
+	ConfigPath    string
+	WritablePath  string
+	DefaultRunner string
+	StoreDir      string
+	PluginsDir    string
+	RegistryRepo  string
+	Skills        SkillsConfig
+	Agents        map[string]AgentSpec
 }
+
+// DefaultRegistryRepo is the official GitHub repo hosting `runners/<name>/hof-runner-<name>`.
+const DefaultRegistryRepo = "ramory-l/hof"
 
 // Resolve loads configuration in priority order:
 //  1. -c / --config flag
 //  2. $HOF_CONFIG
 //  3. $XDG_CONFIG_HOME/hof/config.yaml (default ~/.config/hof/config.yaml)
 //
-// A missing default config file is not an error; built-in defaults are used.
-// An explicitly specified missing config path returns an error.
+// A missing default config file is not an error; sensible defaults are used.
 func Resolve(opts Options) (Resolved, error) {
 	getenv := opts.Getenv
 	if getenv == nil {
@@ -131,6 +134,7 @@ func Resolve(opts Options) (Resolved, error) {
 		cfgPath = DefaultConfigPath(homeDir, getenv)
 	}
 
+	writablePath := cfgPath
 	var raw Config
 	if cfgPath != "" {
 		data, err := os.ReadFile(cfgPath)
@@ -147,12 +151,23 @@ func Resolve(opts Options) (Resolved, error) {
 		}
 	}
 
+	defaultRunner := firstNonEmpty(getenv("HOF_DEFAULT_RUNNER"), raw.DefaultRunner, DefaultRunnerAuto)
+
 	storeDir := firstNonEmpty(getenv("HOF_STORE_DIR"), raw.StoreDir)
 	if storeDir == "" {
 		storeDir = filepath.Join(tempDir, "hof")
 	} else {
 		storeDir = ExpandPath(storeDir, homeDir, getenv)
 	}
+
+	pluginsDir := firstNonEmpty(getenv("HOF_PLUGINS_DIR"), raw.PluginsDir)
+	if pluginsDir == "" {
+		pluginsDir = DefaultPluginsDir(homeDir, getenv)
+	} else {
+		pluginsDir = ExpandPath(pluginsDir, homeDir, getenv)
+	}
+
+	registryRepo := firstNonEmpty(getenv("HOF_REGISTRY_REPO"), raw.RegistryRepo, DefaultRegistryRepo)
 
 	skillsCfg := raw.Skills
 	if envSrc := strings.TrimSpace(getenv("HOF_SKILLS_SOURCE")); envSrc != "" {
@@ -173,11 +188,6 @@ func Resolve(opts Options) (Resolved, error) {
 	}
 	skillsCfg.Ignore = cleanIgnore
 
-	runners := make(map[string]RunnerSpec, len(raw.Runners))
-	for k, v := range raw.Runners {
-		runners[strings.TrimSpace(k)] = v
-	}
-
 	agents := make(map[string]AgentSpec, len(raw.Agents))
 	for k, v := range raw.Agents {
 		if strings.TrimSpace(v.Binary) != "" {
@@ -187,28 +197,99 @@ func Resolve(opts Options) (Resolved, error) {
 	}
 
 	return Resolved{
-		ConfigPath: cfgPath,
-		StoreDir:   filepath.Clean(storeDir),
-		Skills:     skillsCfg,
-		Runners:    runners,
-		Agents:     agents,
+		ConfigPath:    cfgPath,
+		WritablePath:  writablePath,
+		DefaultRunner: defaultRunner,
+		StoreDir:      filepath.Clean(storeDir),
+		PluginsDir:    filepath.Clean(pluginsDir),
+		RegistryRepo:  registryRepo,
+		Skills:        skillsCfg,
+		Agents:        agents,
 	}, nil
+}
+
+// SetDefaultRunner persists default_runner in path, creating the file and parent
+// directories if needed while preserving existing config fields.
+func SetDefaultRunner(path, runnerName string) error {
+	if strings.TrimSpace(path) == "" {
+		return errors.New("config path is empty")
+	}
+	runnerName = strings.TrimSpace(runnerName)
+	if runnerName == "" {
+		return errors.New("runner name is required")
+	}
+
+	var doc yaml.Node
+	if data, err := os.ReadFile(path); err == nil && len(strings.TrimSpace(string(data))) > 0 {
+		if err := yaml.Unmarshal(data, &doc); err != nil {
+			return fmt.Errorf("parse existing config %s: %w", path, err)
+		}
+	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("read config %s: %w", path, err)
+	}
+
+	if doc.Kind == 0 {
+		doc = yaml.Node{
+			Kind: yaml.DocumentNode,
+			Content: []*yaml.Node{
+				{Kind: yaml.MappingNode, Tag: "!!map"},
+			},
+		}
+	}
+	root := doc.Content[0]
+	if root.Kind != yaml.MappingNode {
+		return fmt.Errorf("config %s root must be a YAML mapping", path)
+	}
+
+	updated := false
+	for i := 0; i+1 < len(root.Content); i += 2 {
+		if root.Content[i].Value == "default_runner" {
+			root.Content[i+1].Kind = yaml.ScalarNode
+			root.Content[i+1].Tag = "!!str"
+			root.Content[i+1].Value = runnerName
+			updated = true
+			break
+		}
+	}
+	if !updated {
+		keyNode := &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: "default_runner"}
+		valNode := &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: runnerName}
+		root.Content = append([]*yaml.Node{keyNode, valNode}, root.Content...)
+	}
+
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return fmt.Errorf("create config dir: %w", err)
+	}
+	out, err := yaml.Marshal(&doc)
+	if err != nil {
+		return fmt.Errorf("marshal config: %w", err)
+	}
+	return os.WriteFile(path, out, 0o644)
 }
 
 // DefaultConfigPath returns $XDG_CONFIG_HOME/hof/config.yaml or ~/.config/hof/config.yaml.
 func DefaultConfigPath(homeDir string, getenv func(string) string) string {
+	return filepath.Join(defaultConfigDir(homeDir, getenv), "config.yaml")
+}
+
+// DefaultPluginsDir returns $XDG_CONFIG_HOME/hof/plugins or ~/.config/hof/plugins.
+func DefaultPluginsDir(homeDir string, getenv func(string) string) string {
+	return filepath.Join(defaultConfigDir(homeDir, getenv), "plugins")
+}
+
+func defaultConfigDir(homeDir string, getenv func(string) string) string {
 	if getenv == nil {
 		getenv = os.Getenv
 	}
 	base := strings.TrimSpace(getenv("XDG_CONFIG_HOME"))
 	if base != "" {
 		base = ExpandPath(base, homeDir, getenv)
-		return filepath.Join(base, "hof", "config.yaml")
+		return filepath.Join(base, "hof")
 	}
 	if homeDir == "" {
 		return ""
 	}
-	return filepath.Join(homeDir, ".config", "hof", "config.yaml")
+	return filepath.Join(homeDir, ".config", "hof")
 }
 
 // ExpandPath expands leading ~ and $ENV_VAR references, cleaning the result.

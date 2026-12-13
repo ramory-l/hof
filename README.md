@@ -1,6 +1,8 @@
 # hof
 
-Universal, tool-agnostic CLI for handing off coding agent sessions across directories and runners (`bb`, `zellij`, `tmux`, `manual`, or custom YAML runners) with on-demand, project-scoped skill mounting and clean unmounting.
+Universal, plugin-driven CLI for handing off coding agent sessions across directories and tools with on-demand, project-scoped skill mounting and clean unmounting.
+
+The `hof` core has **zero hardcoded runners or agents** — runners are standalone executables (`hof-runner-<name>`) speaking a simple JSON stdin/stdout protocol (see [docs/PLUGIN-PROTOCOL.md](docs/PLUGIN-PROTOCOL.md)).
 
 ## Install
 
@@ -16,18 +18,34 @@ brew install ramory-l/tap/hof
 go install github.com/ramory-l/hof/cmd/hof@latest
 ```
 
+## Runner Plugins
+
+Install official runners from `runners/` in this repository, or any local executable / URL / `$PATH` plugin named `hof-runner-<name>`:
+
+```bash
+# Install official plugins (bb, rex, zellij, tmux)
+hof install runner rex
+hof install runner bb
+
+# Or install a local / third-party plugin
+hof install runner ./my-plugin/hof-runner-custom
+
+# Inspect installed plugins and choose default selection policy
+hof runner list
+hof set runner auto   # follow active environment (e.g. bb inside BB, rex inside Rex)
+hof set runner rex    # always prefer rex unless --runner overrides it
+hof runner remove bb
+```
+
 ## Configuration
 
-`hof` resolves its configuration file in order:
-
-1. `-c` / `--config <path>` flag
-2. `$HOF_CONFIG`
-3. `$XDG_CONFIG_HOME/hof/config.yaml` (default `~/.config/hof/config.yaml`)
-
-`hof` works with zero configuration (using `$TMPDIR/hof` and built-in runners/agents). Add `~/.config/hof/config.yaml` to configure your master skills directory, default ignored skills, custom runners, or custom CLI agents:
+`hof` reads `~/.config/hof/config.yaml` (override with `-c` / `$HOF_CONFIG`):
 
 ```yaml
-# Optional directory for temporary handoff documents (default: $TMPDIR/hof)
+# "auto" follows the active runner; or set an explicit plugin name ("rex", "bb", "manual")
+default_runner: auto
+
+# Optional directory for temporary handoff documents & mount state (default: $TMPDIR/hof)
 store_dir: ""
 
 # On-demand project-scoped skill mounting (hidden in git info/exclude, removed by `hof unmount`)
@@ -37,21 +55,23 @@ skills:
     - .agents/skills
   ignore: []
 
-# Optional custom launch runners (automatically exposed in `hof discover` & `hof launch`)
-runners:
-  rex:
-    description: Launch via rex
-    detect: "command -v rex"
-    launch: "rex start --cwd {{shellquote .Dir}} --prompt-file {{shellquote .File}}"
-
-# Optional custom CLI agents for terminal runners (zellij, tmux, manual)
-agents: {}
+# CLI coding agents used by terminal runner plugins (rex, zellij, tmux) and `manual`
+agents:
+  pi:
+    binary: pi
+    args: ["--name", "{{.Title}}", "@{{.File}}", "{{.Prompt}}"]
+  codex:
+    binary: codex
+    args: ["{{.Prompt}}"]
+  agy:
+    binary: agy
+    args: ["-i", "{{.Prompt}}"]
 ```
 
 ## Commands
 
 ```bash
-# Discover target git metadata, available skills, runners, and CLI agents
+# Discover target git metadata, skills, CLI agents, and installed runner plugins
 hof discover --dir /path/to/repo --json
 
 # Save a handoff Markdown document from stdin
@@ -60,10 +80,10 @@ hof save --dir /path/to/repo --title "Implement auth" --json <<'EOF'
 ...
 EOF
 
-# Launch a new session (mounts filtered skills into the target project or fresh BB worktree)
-hof launch --runner bb --file <id-or-path> --env worktree --mode root --ignore higgsfield,cloudflare --json
-hof launch --runner zellij --file <id-or-path> --agent pi --only tdd,code-review --json
-hof launch --runner manual --file <id-or-path> --json
+# Launch via default/active runner or explicit --runner (mounts filtered skills automatically)
+hof launch --runner rex --agent pi --file <id> --ignore higgsfield,cloudflare --json
+hof launch --runner bb --opt env=worktree --opt mode=root --opt provider=codex --file <id> --json
+hof launch --runner manual --file <id> --json
 
 # Mount / inspect / remove project-scoped skills directly
 hof mount --dir /path/to/repo --ignore higgsfield
