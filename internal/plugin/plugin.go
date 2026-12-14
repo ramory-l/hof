@@ -84,6 +84,7 @@ type StatusResponse struct {
 type PrepareRequest struct {
 	Dir     string            `json:"dir"`
 	IsGit   bool              `json:"is_git"`
+	GitRoot string            `json:"git_root,omitempty"`
 	Title   string            `json:"title,omitempty"`
 	Options map[string]string `json:"options,omitempty"`
 	DryRun  bool              `json:"dry_run,omitempty"`
@@ -459,6 +460,7 @@ func Launch(ctx context.Context, cfg config.Resolved, req LaunchRequest) (Launch
 	prepResp, err := callPrepare(ctx, chosen.Path, PrepareRequest{
 		Dir:     target.Dir,
 		IsGit:   target.IsGit,
+		GitRoot: target.GitRoot,
 		Title:   req.Title,
 		Options: req.Options,
 		DryRun:  req.DryRun,

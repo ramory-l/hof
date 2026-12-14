@@ -3,6 +3,7 @@ package plugin
 import (
 	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -198,4 +199,232 @@ esac
 	if _, err := Remove(cfg, "rex"); err != nil {
 		t.Fatalf("Remove(rex) error = %v", err)
 	}
+}
+
+func initGitRepo(t *testing.T, dir string) {
+	t.Helper()
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("git", "init", "-q", dir)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git init %s failed: %v: %s", dir, err, out)
+	}
+}
+
+func TestBBPluginPollsAsyncEnvironmentCreateUntilReady(t *testing.T) {
+	root := repoRoot(t)
+	pluginsDir := t.TempDir()
+	storeDir := t.TempDir()
+	skillsSrc := t.TempDir()
+	targetDir := t.TempDir()
+	worktreeDir := t.TempDir()
+	fakeBinDir := t.TempDir()
+	pollCounter := filepath.Join(t.TempDir(), "polls")
+
+	writeSkill(t, skillsSrc, "tdd")
+
+	writeFakeBin(t, fakeBinDir, "bb", `
+case "$1 $2" in
+  "status --json") echo '{"serverId":"srv_1"}' ;;
+  "project list") echo '[{"id":"proj_demo","name":"demo","sources":[{"path":"`+targetDir+`"}]}]' ;;
+  "provider list") echo '[{"id":"codex","available":true}]' ;;
+  "environment create") echo '{"id":"env_async","status":"creating","statusMessage":"Preparing Worktree...","path":null,"lifecycle":{"phase":"active"}}' ;;
+  "environment get")
+    n=0
+    if [ -f "`+pollCounter+`" ]; then n=$(cat "`+pollCounter+`"); fi
+    n=$((n + 1))
+    echo "$n" > "`+pollCounter+`"
+    if [ "$n" -lt 2 ]; then
+      echo '{"id":"env_async","status":"creating","statusMessage":"Preparing Worktree...","path":null,"lifecycle":{"phase":"active"}}'
+    else
+      echo '{"id":"env_async","status":"ready","statusMessage":null,"path":"`+worktreeDir+`","lifecycle":{"phase":"active"}}'
+    fi
+    ;;
+  "thread spawn") echo '{"id":"thr_async"}' ;;
+  *) echo "unexpected bb args: $*" >&2; exit 1 ;;
+esac
+`)
+
+	t.Setenv("PATH", fakeBinDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("BB_THREAD_ID", "thr_parent")
+	t.Setenv("HOF_BB_ENV_POLL_INTERVAL", "0.01")
+	t.Setenv("HOF_BB_ENV_TIMEOUT", "5")
+
+	cfg := config.Resolved{
+		DefaultRunner: "auto",
+		StoreDir:      storeDir,
+		PluginsDir:    pluginsDir,
+		Skills:        config.SkillsConfig{Source: skillsSrc},
+	}
+
+	ctx := context.Background()
+	if _, err := Install(ctx, cfg, InstallOptions{Source: filepath.Join(root, "runners", "bb", "hof-runner-bb")}); err != nil {
+		t.Fatalf("Install(bb) error = %v", err)
+	}
+
+	doc, err := store.Save(storeDir, store.SaveInput{
+		Title:     "Async worktree",
+		TargetDir: targetDir,
+		Body:      "# Handoff\n",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := Launch(ctx, cfg, LaunchRequest{
+		Runner:  "bb",
+		Doc:     doc,
+		Options: map[string]string{"env": "worktree", "mode": "child"},
+	})
+	if err != nil {
+		t.Fatalf("Launch(bb) error = %v", err)
+	}
+	if res.Ref != "@thread:thr_async" || res.WorkDir != worktreeDir || res.EnvironmentID != "env_async" {
+		t.Fatalf("res = %+v", res)
+	}
+	if _, err := os.Stat(filepath.Join(worktreeDir, ".agents", "skills", "tdd", "SKILL.md")); err != nil {
+		t.Errorf("expected tdd mounted in async worktreeDir: %v", err)
+	}
+}
+
+func TestBBPluginFailsFastOnEnvironmentCreateError(t *testing.T) {
+	root := repoRoot(t)
+	pluginsDir := t.TempDir()
+	storeDir := t.TempDir()
+	targetDir := t.TempDir()
+	fakeBinDir := t.TempDir()
+
+	writeFakeBin(t, fakeBinDir, "bb", `
+case "$1 $2" in
+  "status --json") echo '{"serverId":"srv_1"}' ;;
+  "project list") echo '[{"id":"proj_demo","name":"demo","sources":[{"path":"`+targetDir+`"}]}]' ;;
+  "provider list") echo '[{"id":"codex","available":true}]' ;;
+  "environment create") echo '{"id":"env_bad","status":"creating","path":null}' ;;
+  "environment get") echo '{"id":"env_bad","status":"failed","statusMessage":"setup hook failed","path":null}' ;;
+  *) echo "unexpected bb args: $*" >&2; exit 1 ;;
+esac
+`)
+
+	t.Setenv("PATH", fakeBinDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("BB_THREAD_ID", "thr_parent")
+	t.Setenv("HOF_BB_ENV_POLL_INTERVAL", "0.01")
+	t.Setenv("HOF_BB_ENV_TIMEOUT", "5")
+
+	cfg := config.Resolved{
+		DefaultRunner: "auto",
+		StoreDir:      storeDir,
+		PluginsDir:    pluginsDir,
+	}
+
+	ctx := context.Background()
+	if _, err := Install(ctx, cfg, InstallOptions{Source: filepath.Join(root, "runners", "bb", "hof-runner-bb")}); err != nil {
+		t.Fatalf("Install(bb) error = %v", err)
+	}
+
+	doc, err := store.Save(storeDir, store.SaveInput{
+		Title:     "Failing worktree",
+		TargetDir: targetDir,
+		Body:      "# Handoff\n",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_, err = Launch(ctx, cfg, LaunchRequest{
+		Runner:   "bb",
+		Doc:      doc,
+		NoSkills: true,
+		Options:  map[string]string{"env": "worktree"},
+	})
+	if err == nil || !strings.Contains(err.Error(), "setup hook failed") {
+		t.Fatalf("expected setup hook failure error, got %v", err)
+	}
+}
+
+func TestBBPluginDoesNotMatchOuterProjectForNestedGitRepo(t *testing.T) {
+	root := repoRoot(t)
+	pluginsDir := t.TempDir()
+	storeDir := t.TempDir()
+	fakeBinDir := t.TempDir()
+
+	outerRepo := filepath.Join(t.TempDir(), "home-repo")
+	nestedRepo := filepath.Join(outerRepo, "projects", "nested-app")
+	monorepoSubdir := filepath.Join(outerRepo, "services", "api")
+	initGitRepo(t, outerRepo)
+	initGitRepo(t, nestedRepo)
+	if err := os.MkdirAll(monorepoSubdir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	writeFakeBin(t, fakeBinDir, "bb", `
+case "$1 $2" in
+  "status --json") echo '{"serverId":"srv_1"}' ;;
+  "project list") echo '[{"id":"proj_home","name":"home-repo","sources":[{"path":"`+outerRepo+`"}]}]' ;;
+  "provider list") echo '[{"id":"codex","available":true}]' ;;
+  *) echo "unexpected bb args: $*" >&2; exit 1 ;;
+esac
+`)
+
+	t.Setenv("PATH", fakeBinDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("BB_THREAD_ID", "thr_parent")
+
+	cfg := config.Resolved{
+		DefaultRunner: "auto",
+		StoreDir:      storeDir,
+		PluginsDir:    pluginsDir,
+	}
+
+	ctx := context.Background()
+	if _, err := Install(ctx, cfg, InstallOptions{Source: filepath.Join(root, "runners", "bb", "hof-runner-bb")}); err != nil {
+		t.Fatalf("Install(bb) error = %v", err)
+	}
+
+	// Regular subdirectory inside the same git repo still matches outerRepo.
+	subDisc, err := Discover(ctx, cfg, monorepoSubdir)
+	if err != nil {
+		t.Fatalf("Discover(monorepoSubdir) error = %v", err)
+	}
+	if got := bbMetaProjectID(subDisc); got != "proj_home" {
+		t.Fatalf("monorepoSubdir matched project %q, want proj_home", got)
+	}
+
+	// Separate nested git repo must NOT match outerRepo.
+	nestedDisc, err := Discover(ctx, cfg, nestedRepo)
+	if err != nil {
+		t.Fatalf("Discover(nestedRepo) error = %v", err)
+	}
+	if got := bbMetaProjectID(nestedDisc); got != "" {
+		t.Fatalf("nestedRepo matched project %q, want empty", got)
+	}
+
+	doc, err := store.Save(storeDir, store.SaveInput{
+		Title:     "Nested handoff",
+		TargetDir: nestedRepo,
+		Body:      "# Handoff\n",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_, err = Launch(ctx, cfg, LaunchRequest{
+		Runner:   "bb",
+		Doc:      doc,
+		NoSkills: true,
+		Options:  map[string]string{"env": "worktree"},
+	})
+	if err == nil || !strings.Contains(err.Error(), "no BB project matches") {
+		t.Fatalf("expected 'no BB project matches' error, got %v", err)
+	}
+}
+
+func bbMetaProjectID(disc DiscoverResult) string {
+	for _, r := range disc.Runners {
+		if r.ID == "bb" {
+			if id, ok := r.Meta["project_id"].(string); ok {
+				return id
+			}
+		}
+	}
+	return ""
 }

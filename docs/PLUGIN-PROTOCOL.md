@@ -53,6 +53,7 @@ Called by `hof launch` **before** mounting skills. Use this only if the runner p
   {
     "dir": "/abs/path/to/target",
     "is_git": true,
+    "git_root": "/abs/path/to/target",
     "title": "Task title",
     "options": {"env": "worktree"},
     "dry_run": false

@@ -8,6 +8,13 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
+
+
+DEFAULT_ENV_TIMEOUT_SEC = 120.0
+DEFAULT_ENV_POLL_INTERVAL_SEC = 0.25
+TERMINAL_ERROR_STATUSES = {"failed", "error", "destroyed", "deleted", "cancelled", "canceled"}
+TERMINAL_ERROR_PHASES = {"teardown", "destroyed", "failed"}
 
 
 def run_cmd(args):
@@ -21,7 +28,27 @@ def canonical(path):
         return os.path.abspath(path)
 
 
-def match_project(bb_bin, target_dir):
+def is_subpath(child, parent):
+    try:
+        rel = os.path.relpath(child, parent)
+    except ValueError:
+        return False
+    return rel != ".." and not rel.startswith(".." + os.sep)
+
+
+def resolve_git_root(target_dir, git_root="", is_git=None):
+    if git_root:
+        return canonical(git_root)
+    if is_git is False:
+        return ""
+    res = run_cmd(["git", "-C", target_dir, "rev-parse", "--show-toplevel"])
+    if res.returncode != 0:
+        return ""
+    root = res.stdout.strip()
+    return canonical(root) if root else ""
+
+
+def match_project(bb_bin, target_dir, git_root=""):
     res = run_cmd([bb_bin, "project", "list", "--json"])
     if res.returncode != 0:
         return None
@@ -37,6 +64,7 @@ def match_project(bb_bin, target_dir):
             if p and canonical(p) == want:
                 return proj
 
+    gr = canonical(git_root) if git_root else ""
     best = None
     best_len = -1
     for proj in projects:
@@ -45,15 +73,77 @@ def match_project(bb_bin, target_dir):
             if not p:
                 continue
             sc = canonical(p)
-            try:
-                rel = os.path.relpath(want, sc)
-            except ValueError:
+            if not is_subpath(want, sc):
                 continue
-            if rel != ".." and not rel.startswith(".." + os.sep):
-                if len(sc) > best_len:
-                    best = proj
-                    best_len = len(sc)
+            # Do not match an outer project when target_dir lives inside a
+            # separate nested Git repository rooted below that project.
+            if gr and not is_subpath(sc, gr):
+                continue
+            if len(sc) > best_len:
+                best = proj
+                best_len = len(sc)
     return best
+
+
+def env_float(name, default):
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        val = float(raw)
+        return val if val > 0 else default
+    except ValueError:
+        return default
+
+
+def unwrap_env(data):
+    if isinstance(data, dict) and isinstance(data.get("environment"), dict):
+        return data["environment"]
+    return data if isinstance(data, dict) else {}
+
+
+def wait_for_environment(bb_bin, env_id, initial_obj):
+    timeout = env_float("HOF_BB_ENV_TIMEOUT", DEFAULT_ENV_TIMEOUT_SEC)
+    interval = env_float("HOF_BB_ENV_POLL_INTERVAL", DEFAULT_ENV_POLL_INTERVAL_SEC)
+    deadline = time.monotonic() + timeout
+
+    env_obj = initial_obj
+    while True:
+        status = (env_obj.get("status") or "").strip().lower()
+        env_path = (env_obj.get("path") or "").strip()
+        lifecycle = env_obj.get("lifecycle") if isinstance(env_obj.get("lifecycle"), dict) else {}
+        phase = (lifecycle.get("phase") or "").strip().lower()
+        status_msg = (env_obj.get("statusMessage") or "").strip()
+
+        if env_path and status in ("", "ready"):
+            return env_path
+
+        if status in TERMINAL_ERROR_STATUSES or phase in TERMINAL_ERROR_PHASES:
+            detail = f"status={status or phase}"
+            if status_msg:
+                detail += f" ({status_msg})"
+            raise RuntimeError(f"BB environment {env_id} failed to become ready: {detail}")
+
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            detail = f"last status={status or 'unknown'}"
+            if status_msg:
+                detail += f" ({status_msg})"
+            raise RuntimeError(
+                f"timed out waiting for BB environment {env_id} to become ready ({detail}); "
+                f"increase HOF_BB_ENV_TIMEOUT if repo setup takes longer"
+            )
+
+        time.sleep(min(interval, remaining))
+
+        poll = run_cmd([bb_bin, "environment", "get", env_id, "--json"])
+        if poll.returncode != 0:
+            detail = (poll.stderr or poll.stdout).strip() or f"exit status {poll.returncode}"
+            raise RuntimeError(f"bb environment get {env_id} failed: {detail}")
+        try:
+            env_obj = unwrap_env(json.loads(poll.stdout))
+        except json.JSONDecodeError as exc:
+            raise RuntimeError(f"bb environment get {env_id} returned invalid JSON: {exc}") from exc
 
 
 def list_providers(bb_bin):
@@ -88,7 +178,8 @@ def handle_status(req):
 
     target_dir = req.get("dir") or os.getcwd()
     is_git = bool(req.get("is_git", True))
-    proj = match_project(bb_bin, target_dir)
+    git_root = resolve_git_root(target_dir, req.get("git_root") or "", is_git=req.get("is_git"))
+    proj = match_project(bb_bin, target_dir, git_root=git_root)
     providers = list_providers(bb_bin)
 
     modes = ["root", "child"] if in_bb else ["root"]
@@ -144,7 +235,8 @@ def handle_prepare(req):
 
     project_id = (opts.get("project") or "").strip()
     if not project_id:
-        proj = match_project(bb_bin, target_dir)
+        git_root = resolve_git_root(target_dir, req.get("git_root") or "", is_git=req.get("is_git"))
+        proj = match_project(bb_bin, target_dir, git_root=git_root)
         if proj:
             project_id = proj.get("id") or ""
     if not project_id:
@@ -200,11 +292,12 @@ def handle_prepare(req):
         raise RuntimeError(f"bb environment create failed: {detail}")
 
     data = json.loads(res.stdout)
-    env_obj = data.get("environment") if isinstance(data.get("environment"), dict) else data
-    env_id = env_obj.get("id") or ""
-    env_path = env_obj.get("path") or ""
-    if not env_id or not env_path:
-        raise RuntimeError(f"bb environment create missing id or path: {res.stdout.strip()}")
+    env_obj = unwrap_env(data)
+    env_id = (env_obj.get("id") or "").strip()
+    if not env_id:
+        raise RuntimeError(f"bb environment create missing id: {res.stdout.strip()}")
+
+    env_path = wait_for_environment(bb_bin, env_id, env_obj)
 
     return {
         "work_dir": env_path,
