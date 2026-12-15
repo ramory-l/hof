@@ -10,8 +10,8 @@ import subprocess
 import sys
 
 
-def run_cmd(args, cwd=None):
-    return subprocess.run(args, cwd=cwd, capture_output=True, text=True)
+def run_cmd(args, cwd=None, stdin_text=None):
+    return subprocess.run(args, cwd=cwd, input=stdin_text, capture_output=True, text=True)
 
 
 def sanitize(name):
@@ -19,15 +19,46 @@ def sanitize(name):
     return cleaned or "session"
 
 
+def format_report_message(req):
+    status = (req.get("status") or "done").strip().upper()
+    handoff_id = (req.get("handoff_id") or "").strip()
+    title = (req.get("title") or "").strip()
+    summary = (req.get("summary") or "").strip()
+    report_file = (req.get("report_file") or "").strip()
+    header = f"[hof report: {status}]"
+    if title:
+        header += f" {title}"
+    if handoff_id:
+        header += f" ({handoff_id})"
+    lines = [header]
+    if summary:
+        lines.append(summary)
+    if report_file:
+        lines.append(f"Full report: {report_file}")
+    return "\n".join(lines)
+
+
 def handle_status(_req):
     bin_path = shutil.which("tmux")
-    in_session = bool(os.environ.get("TMUX", "").strip())
+    tmux_env = os.environ.get("TMUX", "").strip()
+    pane_id = os.environ.get("TMUX_PANE", "").strip()
+    in_session = bool(tmux_env)
     base = {
         "available": bool(bin_path),
         "active": in_session,
+        "supports_report": True,
         "description": "Open a new tmux window or detached session running a CLI coding agent",
         "needs_agent": True,
     }
+    if in_session:
+        parent_target = {}
+        if pane_id:
+            parent_target["pane_id"] = pane_id
+        socket = tmux_env.split(",", 1)[0].strip()
+        if socket:
+            parent_target["socket"] = socket
+        if parent_target:
+            base["parent_target"] = parent_target
     if not bin_path:
         base["reason"] = "tmux binary not found on PATH"
     else:
@@ -55,13 +86,20 @@ def handle_launch(req):
     session = (opts.get("session") or "").strip()
     in_session = bool(os.environ.get("TMUX", "").strip())
     dry_run = bool(req.get("dry_run"))
+    env_map = req.get("env") or {}
+
+    env_flags = []
+    for k in sorted(env_map.keys()):
+        v = env_map[k]
+        if k and v is not None:
+            env_flags.extend(["-e", f"{k}={v}"])
 
     if in_session and not session:
-        args = [bin_path, "new-window", "-c", work_dir, "-n", title, "--", *agent_cmd]
+        args = [bin_path, "new-window", "-c", work_dir, "-n", title, *env_flags, "--", *agent_cmd]
     else:
         if not session:
             session = "hof-" + sanitize(os.path.basename(work_dir))
-        args = [bin_path, "new-session", "-d", "-s", session, "-c", work_dir, "--", *agent_cmd]
+        args = [bin_path, "new-session", "-d", "-s", session, "-c", work_dir, *env_flags, "--", *agent_cmd]
 
     cmd_str = " ".join(shlex.quote(a) for a in args)
     if dry_run:
@@ -79,9 +117,76 @@ def handle_launch(req):
     }
 
 
+def handle_report(req):
+    bin_path = shutil.which("tmux")
+    if not bin_path:
+        return {"delivered": False, "method": "tmux-paste", "reason": "tmux binary not found on PATH"}
+
+    target = req.get("target") or {}
+    pane_id = (target.get("pane_id") or "").strip()
+    socket = (target.get("socket") or "").strip()
+    if not pane_id:
+        return {"delivered": False, "method": "tmux-paste", "reason": "missing target.pane_id"}
+
+    current_pane = os.environ.get("TMUX_PANE", "").strip()
+    current_socket = os.environ.get("TMUX", "").strip().split(",", 1)[0].strip()
+    same_server = (not socket) or (not current_socket) or (socket == current_socket)
+    if current_pane and pane_id == current_pane and same_server:
+        return {
+            "delivered": False,
+            "method": "tmux-paste",
+            "reason": "target is the current active tmux pane (skipping self-delivery)",
+        }
+
+    base = [bin_path, "-S", socket] if socket else [bin_path]
+    buf_name = f"hof-report-{os.getpid()}"
+    load_args = [*base, "load-buffer", "-b", buf_name, "-"]
+    paste_args = [*base, "paste-buffer", "-p", "-d", "-b", buf_name, "-t", pane_id]
+    enter_args = [*base, "send-keys", "-t", pane_id, "Enter"]
+    cmd_str = " && ".join(
+        " ".join(shlex.quote(a) for a in part)
+        for part in (load_args, paste_args, enter_args)
+    )
+    if req.get("dry_run"):
+        return {"delivered": True, "method": "tmux-paste", "command": cmd_str}
+
+    check = run_cmd([*base, "display-message", "-p", "-t", pane_id, "#{pane_id}"])
+    if check.returncode != 0 or not check.stdout.strip():
+        detail = (check.stderr or check.stdout).strip() or f"pane {pane_id} not found"
+        return {
+            "delivered": False,
+            "method": "tmux-paste",
+            "reason": f"parent tmux pane {pane_id} is unavailable: {detail}",
+            "command": cmd_str,
+        }
+
+    msg = format_report_message(req)
+    load_res = run_cmd(load_args, stdin_text=msg)
+    if load_res.returncode != 0:
+        detail = (load_res.stderr or load_res.stdout).strip() or f"exit status {load_res.returncode}"
+        return {"delivered": False, "method": "tmux-paste", "reason": f"tmux load-buffer failed: {detail}", "command": cmd_str}
+
+    paste_res = run_cmd(paste_args)
+    if paste_res.returncode != 0:
+        run_cmd([*base, "delete-buffer", "-b", buf_name])
+        detail = (paste_res.stderr or paste_res.stdout).strip() or f"exit status {paste_res.returncode}"
+        return {"delivered": False, "method": "tmux-paste", "reason": f"tmux paste-buffer failed: {detail}", "command": cmd_str}
+
+    enter_res = run_cmd(enter_args)
+    if enter_res.returncode != 0:
+        detail = (enter_res.stderr or enter_res.stdout).strip() or f"exit status {enter_res.returncode}"
+        return {"delivered": False, "method": "tmux-paste", "reason": f"tmux send-keys failed: {detail}", "command": cmd_str}
+
+    return {
+        "delivered": True,
+        "method": "tmux-paste",
+        "command": cmd_str,
+    }
+
+
 def main():
     if len(sys.argv) < 2:
-        sys.stderr.write("usage: hof-runner-tmux <status|prepare|launch>\n")
+        sys.stderr.write("usage: hof-runner-tmux <status|prepare|launch|report>\n")
         sys.exit(2)
 
     sub = sys.argv[1]
@@ -95,6 +200,8 @@ def main():
             out = handle_prepare(req)
         elif sub == "launch":
             out = handle_launch(req)
+        elif sub == "report":
+            out = handle_report(req)
         else:
             raise RuntimeError(f"unknown subcommand: {sub}")
     except Exception as exc:

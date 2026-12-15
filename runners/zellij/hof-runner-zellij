@@ -13,22 +13,91 @@ def run_cmd(args, cwd=None):
     return subprocess.run(args, cwd=cwd, capture_output=True, text=True)
 
 
-def list_sessions(bin_path):
-    res = run_cmd([bin_path, "list-sessions", "--short", "--no-formatting"])
+def list_sessions(bin_path, include_exited=True):
+    args = [bin_path, "list-sessions", "--no-formatting"]
+    if include_exited:
+        args.append("--short")
+    res = run_cmd(args)
     if res.returncode != 0:
         return []
-    return [line.strip() for line in res.stdout.splitlines() if line.strip()]
+    out = []
+    for line in res.stdout.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        if not include_exited and "(EXITED" in line:
+            continue
+        name = line.split()[0]
+        if name:
+            out.append(name)
+    return out
+
+
+def pane_exists(bin_path, session, pane_id):
+    res = run_cmd([bin_path, "--session", session, "action", "list-panes", "--json"])
+    if res.returncode != 0:
+        return False, (res.stderr or res.stdout).strip() or f"exit status {res.returncode}"
+    raw = res.stdout.strip()
+    if not raw:
+        return True, ""
+    try:
+        panes = json.loads(raw)
+    except json.JSONDecodeError:
+        return True, ""
+    if not isinstance(panes, list):
+        return True, ""
+    want = pane_id.strip()
+    want_num = want.removeprefix("terminal_").removeprefix("plugin_")
+    for p in panes:
+        if not isinstance(p, dict):
+            continue
+        pid = str(p.get("id", "")).strip()
+        if pid == want or pid == want_num or f"terminal_{pid}" == want or f"plugin_{pid}" == want:
+            if p.get("exited"):
+                return False, f"pane {pane_id} has exited"
+            return True, ""
+    return False, f"pane {pane_id} not found in session {session!r}"
+
+
+def format_report_message(req):
+    status = (req.get("status") or "done").strip().upper()
+    handoff_id = (req.get("handoff_id") or "").strip()
+    title = (req.get("title") or "").strip()
+    summary = (req.get("summary") or "").strip()
+    report_file = (req.get("report_file") or "").strip()
+    header = f"[hof report: {status}]"
+    if title:
+        header += f" {title}"
+    if handoff_id:
+        header += f" ({handoff_id})"
+    lines = [header]
+    if summary:
+        lines.append(summary)
+    if report_file:
+        lines.append(f"Full report: {report_file}")
+    return "\n".join(lines)
 
 
 def handle_status(_req):
     bin_path = shutil.which("zellij")
     in_session = bool(os.environ.get("ZELLIJ", "").strip())
+    session_name = os.environ.get("ZELLIJ_SESSION_NAME", "").strip()
+    pane_id = os.environ.get("ZELLIJ_PANE_ID", "").strip()
     base = {
         "available": False,
         "active": in_session,
+        "supports_report": True,
         "description": "Open a new Zellij tab running a CLI coding agent",
         "needs_agent": True,
     }
+    if in_session:
+        parent_target = {}
+        if session_name:
+            parent_target["session"] = session_name
+        if pane_id:
+            parent_target["pane_id"] = pane_id
+        if parent_target:
+            base["parent_target"] = parent_target
     if not bin_path:
         base["reason"] = "zellij binary not found on PATH"
         return base
@@ -67,6 +136,14 @@ def handle_launch(req):
     session = (opts.get("session") or "").strip()
     in_session = bool(os.environ.get("ZELLIJ", "").strip())
     dry_run = bool(req.get("dry_run"))
+    env_map = req.get("env") or {}
+
+    env_prefix = []
+    for k in sorted(env_map.keys()):
+        v = env_map[k]
+        if k and v is not None:
+            env_prefix.append(f"{k}={v}")
+    launch_cmd = ["env", *env_prefix, *agent_cmd] if env_prefix else list(agent_cmd)
 
     args = [bin_path]
     if not in_session:
@@ -80,7 +157,7 @@ def handle_launch(req):
                 raise RuntimeError("no active Zellij session found; start Zellij first or use --runner manual")
         args.extend(["--session", session])
 
-    args.extend(["action", "new-tab", "--cwd", work_dir, "--name", title, "--", *agent_cmd])
+    args.extend(["action", "new-tab", "--cwd", work_dir, "--name", title, "--", *launch_cmd])
     cmd_str = " ".join(shlex.quote(a) for a in args)
     if dry_run:
         return {"session": session, "command": cmd_str}
@@ -97,9 +174,78 @@ def handle_launch(req):
     }
 
 
+def handle_report(req):
+    bin_path = shutil.which("zellij")
+    if not bin_path:
+        return {"delivered": False, "method": "zellij-paste", "reason": "zellij binary not found on PATH"}
+
+    target = req.get("target") or {}
+    session = (target.get("session") or "").strip()
+    pane_id = (target.get("pane_id") or "").strip()
+    if not session or not pane_id:
+        return {
+            "delivered": False,
+            "method": "zellij-paste",
+            "reason": "missing target.session or target.pane_id",
+        }
+
+    cur_session = os.environ.get("ZELLIJ_SESSION_NAME", "").strip()
+    cur_pane = os.environ.get("ZELLIJ_PANE_ID", "").strip()
+    if cur_session and cur_pane and session == cur_session and pane_id == cur_pane:
+        return {
+            "delivered": False,
+            "method": "zellij-paste",
+            "reason": "target is the current active Zellij pane (skipping self-delivery)",
+        }
+
+    msg = format_report_message(req)
+    paste_args = [bin_path, "--session", session, "action", "paste", "-p", pane_id, msg]
+    enter_args = [bin_path, "--session", session, "action", "send-keys", "-p", pane_id, "Enter"]
+    cmd_str = " && ".join(
+        " ".join(shlex.quote(a) for a in part)
+        for part in (paste_args, enter_args)
+    )
+    if req.get("dry_run"):
+        return {"delivered": True, "method": "zellij-paste", "command": cmd_str}
+
+    sessions = list_sessions(bin_path, include_exited=False)
+    if session not in sessions:
+        return {
+            "delivered": False,
+            "method": "zellij-paste",
+            "reason": f"parent Zellij session {session!r} is no longer active",
+            "command": cmd_str,
+        }
+
+    ok, pane_err = pane_exists(bin_path, session, pane_id)
+    if not ok:
+        return {
+            "delivered": False,
+            "method": "zellij-paste",
+            "reason": f"parent Zellij pane {pane_id} is unavailable: {pane_err}",
+            "command": cmd_str,
+        }
+
+    paste_res = run_cmd(paste_args)
+    if paste_res.returncode != 0:
+        detail = (paste_res.stderr or paste_res.stdout).strip() or f"exit status {paste_res.returncode}"
+        return {"delivered": False, "method": "zellij-paste", "reason": f"zellij paste failed: {detail}", "command": cmd_str}
+
+    enter_res = run_cmd(enter_args)
+    if enter_res.returncode != 0:
+        detail = (enter_res.stderr or enter_res.stdout).strip() or f"exit status {enter_res.returncode}"
+        return {"delivered": False, "method": "zellij-paste", "reason": f"zellij send-keys failed: {detail}", "command": cmd_str}
+
+    return {
+        "delivered": True,
+        "method": "zellij-paste",
+        "command": cmd_str,
+    }
+
+
 def main():
     if len(sys.argv) < 2:
-        sys.stderr.write("usage: hof-runner-zellij <status|prepare|launch>\n")
+        sys.stderr.write("usage: hof-runner-zellij <status|prepare|launch|report>\n")
         sys.exit(2)
 
     sub = sys.argv[1]
@@ -113,6 +259,8 @@ def main():
             out = handle_prepare(req)
         elif sub == "launch":
             out = handle_launch(req)
+        elif sub == "report":
+            out = handle_report(req)
         else:
             raise RuntimeError(f"unknown subcommand: {sub}")
     except Exception as exc:

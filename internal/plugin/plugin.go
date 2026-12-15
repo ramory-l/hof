@@ -71,13 +71,15 @@ type StatusRequest struct {
 
 // StatusResponse is read as JSON from stdout of `<plugin> status`.
 type StatusResponse struct {
-	Available   bool           `json:"available"`
-	Active      bool           `json:"active,omitempty"`
-	Description string         `json:"description,omitempty"`
-	Reason      string         `json:"reason,omitempty"`
-	NeedsAgent  bool           `json:"needs_agent,omitempty"`
-	Options     []OptionSpec   `json:"options,omitempty"`
-	Meta        map[string]any `json:"meta,omitempty"`
+	Available      bool           `json:"available"`
+	Active         bool           `json:"active,omitempty"`
+	SupportsReport bool           `json:"supports_report,omitempty"`
+	ParentTarget   map[string]any `json:"parent_target,omitempty"`
+	Description    string         `json:"description,omitempty"`
+	Reason         string         `json:"reason,omitempty"`
+	NeedsAgent     bool           `json:"needs_agent,omitempty"`
+	Options        []OptionSpec   `json:"options,omitempty"`
+	Meta           map[string]any `json:"meta,omitempty"`
 }
 
 // PrepareRequest is sent as JSON on stdin to `<plugin> prepare`.
@@ -100,19 +102,22 @@ type PrepareResponse struct {
 
 // LaunchInput is sent as JSON on stdin to `<plugin> launch`.
 type LaunchInput struct {
-	Dir          string            `json:"dir"`
-	WorkDir      string            `json:"work_dir"`
-	File         string            `json:"file"`
-	Title        string            `json:"title"`
-	Prompt       string            `json:"prompt"`
-	Body         string            `json:"body,omitempty"`
-	SourceDir    string            `json:"source_dir,omitempty"`
-	SourceThread string            `json:"source_thread,omitempty"`
-	Agent        string            `json:"agent,omitempty"`
-	AgentCmd     []string          `json:"agent_cmd,omitempty"`
-	Options      map[string]string `json:"options,omitempty"`
-	State        map[string]any    `json:"state,omitempty"`
-	DryRun       bool              `json:"dry_run,omitempty"`
+	HandoffID  string            `json:"handoff_id,omitempty"`
+	Dir        string            `json:"dir"`
+	WorkDir    string            `json:"work_dir"`
+	File       string            `json:"file"`
+	Title      string            `json:"title"`
+	Prompt     string            `json:"prompt"`
+	Body       string            `json:"body,omitempty"`
+	SourceDir  string            `json:"source_dir,omitempty"`
+	Parent     *store.ParentRef  `json:"parent,omitempty"`
+	ReportMode string            `json:"report_mode,omitempty"`
+	Env        map[string]string `json:"env,omitempty"`
+	Agent      string            `json:"agent,omitempty"`
+	AgentCmd   []string          `json:"agent_cmd,omitempty"`
+	Options    map[string]string `json:"options,omitempty"`
+	State      map[string]any    `json:"state,omitempty"`
+	DryRun     bool              `json:"dry_run,omitempty"`
 }
 
 // LaunchOutput is read as JSON from stdout of `<plugin> launch`.
@@ -127,29 +132,32 @@ type LaunchOutput struct {
 
 // RunnerInfo summarizes one runner in `hof discover` / `hof runner list`.
 type RunnerInfo struct {
-	ID          string         `json:"id"`
-	Kind        string         `json:"kind"` // plugin | builtin
-	Path        string         `json:"path,omitempty"`
-	Source      string         `json:"source,omitempty"`
-	Available   bool           `json:"available"`
-	Active      bool           `json:"active,omitempty"`
-	IsDefault   bool           `json:"is_default,omitempty"`
-	Description string         `json:"description,omitempty"`
-	Reason      string         `json:"reason,omitempty"`
-	NeedsAgent  bool           `json:"needs_agent,omitempty"`
-	Options     []OptionSpec   `json:"options,omitempty"`
-	Meta        map[string]any `json:"meta,omitempty"`
+	ID             string         `json:"id"`
+	Kind           string         `json:"kind"` // plugin | builtin
+	Path           string         `json:"path,omitempty"`
+	Source         string         `json:"source,omitempty"`
+	Available      bool           `json:"available"`
+	Active         bool           `json:"active,omitempty"`
+	SupportsReport bool           `json:"supports_report,omitempty"`
+	ParentTarget   map[string]any `json:"parent_target,omitempty"`
+	IsDefault      bool           `json:"is_default,omitempty"`
+	Description    string         `json:"description,omitempty"`
+	Reason         string         `json:"reason,omitempty"`
+	NeedsAgent     bool           `json:"needs_agent,omitempty"`
+	Options        []OptionSpec   `json:"options,omitempty"`
+	Meta           map[string]any `json:"meta,omitempty"`
 }
 
 // DiscoverResult is returned by `hof discover`.
 type DiscoverResult struct {
-	Target         TargetInfo     `json:"target"`
-	CurrentDir     string         `json:"current_dir"`
-	DefaultRunner  string         `json:"default_runner"`
-	ResolvedRunner string         `json:"resolved_runner"`
-	Skills         *SkillsSummary `json:"skills,omitempty"`
-	Agents         []AgentInfo    `json:"agents"`
-	Runners        []RunnerInfo   `json:"runners"`
+	Target         TargetInfo       `json:"target"`
+	CurrentDir     string           `json:"current_dir"`
+	DefaultRunner  string           `json:"default_runner"`
+	ResolvedRunner string           `json:"resolved_runner"`
+	ActiveParent   *store.ParentRef `json:"active_parent,omitempty"`
+	Skills         *SkillsSummary   `json:"skills,omitempty"`
+	Agents         []AgentInfo      `json:"agents"`
+	Runners        []RunnerInfo     `json:"runners"`
 }
 
 // LaunchRequest configures `hof launch`.
@@ -159,6 +167,7 @@ type LaunchRequest struct {
 	TargetDir    string
 	Title        string
 	Agent        string
+	ReportMode   string
 	Options      map[string]string
 	IgnoreSkills []string
 	OnlySkills   []string
@@ -168,12 +177,15 @@ type LaunchRequest struct {
 
 // LaunchResult is returned by `hof launch`.
 type LaunchResult struct {
+	HandoffID     string              `json:"handoff_id,omitempty"`
 	Runner        string              `json:"runner"`
 	TargetDir     string              `json:"target_dir"`
 	WorkDir       string              `json:"work_dir"`
 	EnvironmentID string              `json:"environment_id,omitempty"`
 	File          string              `json:"file"`
 	Title         string              `json:"title,omitempty"`
+	Parent        *store.ParentRef    `json:"parent,omitempty"`
+	ReportMode    string              `json:"report_mode,omitempty"`
 	DryRun        bool                `json:"dry_run,omitempty"`
 	Ref           string              `json:"ref,omitempty"`
 	ThreadID      string              `json:"thread_id,omitempty"`
@@ -327,6 +339,8 @@ func Discover(ctx context.Context, cfg config.Resolved, targetDir string) (Disco
 		} else {
 			ri.Available = resp.Available
 			ri.Active = resp.Active
+			ri.SupportsReport = resp.SupportsReport
+			ri.ParentTarget = resp.ParentTarget
 			ri.Description = resp.Description
 			ri.Reason = resp.Reason
 			ri.NeedsAgent = resp.NeedsAgent
@@ -345,12 +359,23 @@ func Discover(ctx context.Context, cfg config.Resolved, targetDir string) (Disco
 	})
 
 	resolved := ResolveDefaultRunner(cfg.DefaultRunner, runners)
+	var activeParent *store.ParentRef
+	for _, r := range runners {
+		if r.Kind == "plugin" && r.Active {
+			activeParent = &store.ParentRef{
+				Runner: r.ID,
+				Target: r.ParentTarget,
+			}
+			break
+		}
+	}
 
 	return DiscoverResult{
 		Target:         target,
 		CurrentDir:     wd,
 		DefaultRunner:  cfg.DefaultRunner,
 		ResolvedRunner: resolved,
+		ActiveParent:   activeParent,
 		Skills:         skillSummary,
 		Agents:         agents,
 		Runners:        runners,
@@ -400,17 +425,33 @@ func Launch(ctx context.Context, cfg config.Resolved, req LaunchRequest) (Launch
 		req.Title = "Handoff: " + target.Name
 	}
 
+	reportMode, err := resolveEffectiveReportMode(req.ReportMode, req.Doc.ReportMode)
+	if err != nil {
+		return LaunchResult{}, err
+	}
+	req.ReportMode = reportMode
+
+	parent := req.Doc.Parent
+	var disc *DiscoverResult
 	runnerID := strings.TrimSpace(req.Runner)
 	if runnerID == "" || runnerID == config.DefaultRunnerAuto {
-		disc, err := Discover(ctx, cfg, target.Dir)
+		d, err := Discover(ctx, cfg, target.Dir)
 		if err != nil {
 			return LaunchResult{}, err
 		}
-		runnerID = disc.ResolvedRunner
+		disc = &d
+		runnerID = d.ResolvedRunner
+	}
+	if !parent.Valid() {
+		if disc != nil && disc.ActiveParent.Valid() {
+			parent = disc.ActiveParent
+		} else {
+			parent = DetectParent(ctx, cfg, target)
+		}
 	}
 
 	if runnerID == "manual" {
-		return launchManual(cfg, target, req)
+		return launchManual(cfg, target, req, parent)
 	}
 
 	installed := FindInstalled(cfg.PluginsDir, os.Getenv("PATH"))
@@ -498,25 +539,31 @@ func Launch(ctx context.Context, cfg config.Resolved, req LaunchRequest) (Launch
 	if sourceDir == "" {
 		sourceDir, _ = os.Getwd()
 	}
-	sourceThread := strings.TrimSpace(req.Doc.SourceThread)
-	if sourceThread == "" {
-		sourceThread = strings.TrimSpace(os.Getenv("BB_THREAD_ID"))
+
+	var childEnv map[string]string
+	if strings.TrimSpace(req.Doc.ID) != "" {
+		childEnv = map[string]string{
+			"HOF_HANDOFF_ID": strings.TrimSpace(req.Doc.ID),
+		}
 	}
 
 	launchIn := LaunchInput{
-		Dir:          target.Dir,
-		WorkDir:      workDir,
-		File:         req.Doc.File,
-		Title:        req.Title,
-		Prompt:       defaultPromptText(req.Doc.File),
-		Body:         req.Doc.Body,
-		SourceDir:    sourceDir,
-		SourceThread: sourceThread,
-		Agent:        agentID,
-		AgentCmd:     agentCmd,
-		Options:      req.Options,
-		State:        prepResp.State,
-		DryRun:       req.DryRun,
+		HandoffID:  strings.TrimSpace(req.Doc.ID),
+		Dir:        target.Dir,
+		WorkDir:    workDir,
+		File:       req.Doc.File,
+		Title:      req.Title,
+		Prompt:     buildLaunchPrompt(req.Doc.File, req.Doc.ID, req.ReportMode),
+		Body:       req.Doc.Body,
+		SourceDir:  sourceDir,
+		Parent:     parent,
+		ReportMode: req.ReportMode,
+		Env:        childEnv,
+		Agent:      agentID,
+		AgentCmd:   agentCmd,
+		Options:    req.Options,
+		State:      prepResp.State,
+		DryRun:     req.DryRun,
 	}
 
 	launchOut, err := callLaunch(ctx, chosen.Path, launchIn)
@@ -534,18 +581,47 @@ func Launch(ctx context.Context, cfg config.Resolved, req LaunchRequest) (Launch
 		fullCmd = prepResp.Command
 	}
 
+	ephemeralWorktree := strings.TrimSpace(prepResp.EnvironmentID) != "" ||
+		(strings.TrimSpace(prepResp.WorkDir) != "" && canonicalPath(workDir) != canonicalPath(target.Dir))
+
+	mountedSkillsDir := ""
+	if mountRep != nil && len(mountRep.Mounted) > 0 && !ephemeralWorktree {
+		mountedSkillsDir = workDir
+	}
+
+	if !req.DryRun && strings.TrimSpace(req.Doc.ID) != "" && strings.TrimSpace(cfg.StoreDir) != "" {
+		_ = store.SaveLaunch(cfg.StoreDir, store.LaunchRecord{
+			HandoffID:         strings.TrimSpace(req.Doc.ID),
+			HandoffFile:       req.Doc.File,
+			Title:             req.Title,
+			Runner:            runnerID,
+			TargetDir:         target.Dir,
+			WorkDir:           workDir,
+			EphemeralWorktree: ephemeralWorktree,
+			MountedSkillsDir:  mountedSkillsDir,
+			Parent:            parent,
+			ReportMode:        req.ReportMode,
+			Ref:               launchOut.Ref,
+			Session:           launchOut.Session,
+			ThreadID:          launchOut.ThreadID,
+		})
+	}
+
 	unmountCmd := ""
 	if mountRep != nil && len(mountRep.Mounted) > 0 {
 		unmountCmd = "hof unmount --dir " + ShellQuote(workDir)
 	}
 
 	return LaunchResult{
+		HandoffID:     strings.TrimSpace(req.Doc.ID),
 		Runner:        runnerID,
 		TargetDir:     target.Dir,
 		WorkDir:       workDir,
 		EnvironmentID: prepResp.EnvironmentID,
 		File:          req.Doc.File,
 		Title:         req.Title,
+		Parent:        parent,
+		ReportMode:    req.ReportMode,
 		DryRun:        req.DryRun,
 		Ref:           launchOut.Ref,
 		ThreadID:      launchOut.ThreadID,
@@ -559,7 +635,7 @@ func Launch(ctx context.Context, cfg config.Resolved, req LaunchRequest) (Launch
 	}, nil
 }
 
-func launchManual(cfg config.Resolved, target TargetInfo, req LaunchRequest) (LaunchResult, error) {
+func launchManual(cfg config.Resolved, target TargetInfo, req LaunchRequest, parent *store.ParentRef) (LaunchResult, error) {
 	var mountRep *skills.MountReport
 	if cfg.Skills.Enabled() && !req.NoSkills {
 		rep, err := skills.Mount(cfg.Skills, target.Dir, skills.MountOptions{
@@ -580,14 +656,38 @@ func launchManual(cfg config.Resolved, target TargetInfo, req LaunchRequest) (La
 			continue
 		}
 		_, bin, args, err := resolveAgentCommand(cfg.Agents, ag.ID, target, LaunchRequest{
-			Doc:    req.Doc,
-			Title:  req.Title,
-			DryRun: true,
+			Doc:        req.Doc,
+			Title:      req.Title,
+			ReportMode: req.ReportMode,
+			DryRun:     true,
 		})
 		if err != nil {
 			continue
 		}
-		cmds[ag.ID] = fmt.Sprintf("cd %s && %s", ShellQuote(target.Dir), FormatCommand(bin, args))
+		envPrefix := ""
+		if id := strings.TrimSpace(req.Doc.ID); id != "" {
+			envPrefix = "HOF_HANDOFF_ID=" + ShellQuote(id) + " "
+		}
+		cmds[ag.ID] = fmt.Sprintf("cd %s && %s%s", ShellQuote(target.Dir), envPrefix, FormatCommand(bin, args))
+	}
+
+	mountedSkillsDir := ""
+	if mountRep != nil && len(mountRep.Mounted) > 0 {
+		mountedSkillsDir = target.Dir
+	}
+
+	if !req.DryRun && strings.TrimSpace(req.Doc.ID) != "" && strings.TrimSpace(cfg.StoreDir) != "" {
+		_ = store.SaveLaunch(cfg.StoreDir, store.LaunchRecord{
+			HandoffID:        strings.TrimSpace(req.Doc.ID),
+			HandoffFile:      req.Doc.File,
+			Title:            req.Title,
+			Runner:           "manual",
+			TargetDir:        target.Dir,
+			WorkDir:          target.Dir,
+			MountedSkillsDir: mountedSkillsDir,
+			Parent:           parent,
+			ReportMode:       req.ReportMode,
+		})
 	}
 
 	unmountCmd := ""
@@ -596,11 +696,14 @@ func launchManual(cfg config.Resolved, target TargetInfo, req LaunchRequest) (La
 	}
 
 	return LaunchResult{
+		HandoffID:     strings.TrimSpace(req.Doc.ID),
 		Runner:        "manual",
 		TargetDir:     target.Dir,
 		WorkDir:       target.Dir,
 		File:          req.Doc.File,
 		Title:         req.Title,
+		Parent:        parent,
+		ReportMode:    req.ReportMode,
 		DryRun:        req.DryRun,
 		Commands:      cmds,
 		MountedSkills: mountRep,
@@ -702,10 +805,11 @@ func discoverAgents(agents map[string]config.AgentSpec) []AgentInfo {
 }
 
 type agentTemplateData struct {
-	Dir    string
-	File   string
-	Title  string
-	Prompt string
+	Dir       string
+	File      string
+	Title     string
+	HandoffID string
+	Prompt    string
 }
 
 func resolveAgentCommand(agents map[string]config.AgentSpec, agentName string, target TargetInfo, req LaunchRequest) (id, bin string, args []string, err error) {
@@ -738,10 +842,11 @@ func resolveAgentCommand(agents map[string]config.AgentSpec, agentName string, t
 	}
 
 	data := agentTemplateData{
-		Dir:    target.Dir,
-		File:   req.Doc.File,
-		Title:  req.Title,
-		Prompt: defaultPromptText(req.Doc.File),
+		Dir:       target.Dir,
+		File:      req.Doc.File,
+		Title:     req.Title,
+		HandoffID: strings.TrimSpace(req.Doc.ID),
+		Prompt:    buildLaunchPrompt(req.Doc.File, req.Doc.ID, req.ReportMode),
 	}
 
 	args = make([]string, 0, len(spec.Args))
@@ -769,8 +874,44 @@ func renderAgentArg(tmpl string, data agentTemplateData) (string, error) {
 	return buf.String(), nil
 }
 
-func defaultPromptText(filePath string) string {
-	return fmt.Sprintf("Read the handoff document at %s and continue the work described there. Verify the current workspace state before acting.", filePath)
+func buildLaunchPrompt(filePath, handoffID, reportMode string) string {
+	base := fmt.Sprintf("Read the handoff document at %s and continue the work described there. Verify the current workspace state before acting.", filePath)
+	id := strings.TrimSpace(handoffID)
+	mode := strings.ToLower(strings.TrimSpace(reportMode))
+	if id == "" || mode == store.ReportModeNone {
+		return base
+	}
+	quotedID := id
+	if strings.ContainsAny(id, " \t\n'\"\\$`|&;<>()") {
+		quotedID = ShellQuote(id)
+	}
+	switch mode {
+	case store.ReportModeDetailed:
+		return fmt.Sprintf("%s When finished or blocked, report back by running: hof report --id %s --status done|blocked --summary \"<one-line summary>\" --from-file - <<'EOF' (include changes, files, tests, decisions, follow-ups, or blockers).", base, quotedID)
+	default:
+		return fmt.Sprintf("%s When finished or blocked, report back by running: hof report --id %s --status done|blocked --summary \"<concise summary of changes, tests, or blockers>\".", base, quotedID)
+	}
+}
+
+func resolveEffectiveReportMode(override, docMode string) (string, error) {
+	if strings.TrimSpace(override) != "" {
+		return store.ValidateReportMode(override)
+	}
+	if strings.TrimSpace(docMode) != "" {
+		return store.ValidateReportMode(docMode)
+	}
+	return store.ReportModeBrief, nil
+}
+
+func canonicalPath(p string) string {
+	clean := filepath.Clean(p)
+	if abs, err := filepath.Abs(clean); err == nil {
+		clean = abs
+	}
+	if real, err := filepath.EvalSymlinks(clean); err == nil {
+		return filepath.Clean(real)
+	}
+	return clean
 }
 
 // ShellQuote wraps s in POSIX single quotes safely.

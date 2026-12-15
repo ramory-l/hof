@@ -17,8 +17,8 @@ TERMINAL_ERROR_STATUSES = {"failed", "error", "destroyed", "deleted", "cancelled
 TERMINAL_ERROR_PHASES = {"teardown", "destroyed", "failed"}
 
 
-def run_cmd(args):
-    return subprocess.run(args, capture_output=True, text=True)
+def run_cmd(args, stdin_text=None):
+    return subprocess.run(args, input=stdin_text, capture_output=True, text=True)
 
 
 def canonical(path):
@@ -157,15 +157,55 @@ def list_providers(bb_bin):
     return [p["id"] for p in items if isinstance(p, dict) and p.get("available") and p.get("id")]
 
 
+def format_report_message(req):
+    status = (req.get("status") or "done").strip().upper()
+    handoff_id = (req.get("handoff_id") or "").strip()
+    title = (req.get("title") or "").strip()
+    summary = (req.get("summary") or "").strip()
+    report_file = (req.get("report_file") or "").strip()
+    header = f"[hof report: {status}]"
+    if title:
+        header += f" {title}"
+    if handoff_id:
+        header += f" ({handoff_id})"
+    lines = [header]
+    if summary:
+        lines.append(summary)
+    if report_file:
+        lines.append(f"Full report: {report_file}")
+    return "\n".join(lines)
+
+
+def build_report_footer(handoff_id, report_mode):
+    if not handoff_id or report_mode == "none":
+        return ""
+    quoted_id = shlex.quote(handoff_id)
+    if report_mode == "detailed":
+        cmd = (
+            f'hof report --id {quoted_id} --status done|blocked '
+            f'--summary "<one-line summary>" --from-file - <<\'EOF\'\n...\nEOF'
+        )
+    else:
+        cmd = (
+            f'hof report --id {quoted_id} --status done|blocked '
+            f'--summary "<concise summary of changes, tests, or blockers>"'
+        )
+    return f"\n## Reporting back\n\nWhen finished or blocked, report back by running:\n\n```bash\n{cmd}\n```\n"
+
+
 def handle_status(req):
     bb_bin = shutil.which("bb")
-    in_bb = bool(os.environ.get("BB_THREAD_ID", "").strip())
+    bb_thread_id = os.environ.get("BB_THREAD_ID", "").strip()
+    in_bb = bool(bb_thread_id)
     base = {
         "available": False,
         "active": in_bb,
+        "supports_report": True,
         "description": "Spawn a new BB thread in the target project",
         "needs_agent": False,
     }
+    if in_bb:
+        base["parent_target"] = {"thread_id": bb_thread_id}
     if not bb_bin:
         base["reason"] = "bb binary not found on PATH"
         return base
@@ -217,7 +257,7 @@ def handle_status(req):
         "project_id": proj.get("id") if proj else "",
         "project_name": proj.get("name") if proj else "",
         "providers": providers,
-        "bb_thread_id": os.environ.get("BB_THREAD_ID", "").strip(),
+        "bb_thread_id": bb_thread_id,
     }
     return base
 
@@ -328,6 +368,18 @@ def extract_thread_id(raw):
     return ""
 
 
+def parent_bb_thread(req):
+    parent = req.get("parent")
+    if isinstance(parent, dict) and parent.get("runner"):
+        if parent.get("runner") != "bb":
+            return ""
+        target = parent.get("target") or {}
+        if isinstance(target, dict) and target.get("thread_id"):
+            return str(target["thread_id"]).strip()
+        return ""
+    return os.environ.get("BB_THREAD_ID", "").strip()
+
+
 def handle_launch(req):
     bb_bin = shutil.which("bb")
     if not bb_bin:
@@ -348,17 +400,28 @@ def handle_launch(req):
     if mode == "child" and not os.environ.get("BB_THREAD_ID", "").strip():
         raise RuntimeError("--opt mode=child requires running inside an active BB thread")
 
-    source_thread = (req.get("source_thread") or os.environ.get("BB_THREAD_ID", "")).strip()
+    source_thread = parent_bb_thread(req)
+    handoff_id = (req.get("handoff_id") or "").strip()
+    report_mode = (req.get("report_mode") or "").strip()
     body = req.get("body") or ""
     prompt_file = req.get("file") or ""
     temp_prompt = None
 
-    if not dry_run and source_thread and f"@thread:{source_thread}" not in body:
+    need_thread_prefix = bool(source_thread and f"@thread:{source_thread}" not in body)
+    has_report_id = bool(handoff_id and f"--id {handoff_id}" in body)
+    report_footer = build_report_footer(handoff_id, report_mode) if not has_report_id else ""
+    need_temp = not dry_run and (need_thread_prefix or bool(report_footer))
+
+    if need_temp:
         fd, temp_prompt = tempfile.mkstemp(prefix="hof-bb-prompt-", suffix=".md")
         try:
-            content = f"Continue from @thread:{source_thread}\n\n{body.lstrip()}"
-            if not content.endswith("\n"):
+            content = body.lstrip()
+            if need_thread_prefix:
+                content = f"Continue from @thread:{source_thread}\n\n{content}"
+            if content and not content.endswith("\n"):
                 content += "\n"
+            if report_footer:
+                content += report_footer
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
                 fh.write(content)
             prompt_file = temp_prompt
@@ -414,9 +477,68 @@ def handle_launch(req):
                 pass
 
 
+def handle_report(req):
+    bb_bin = shutil.which("bb")
+    if not bb_bin:
+        return {"delivered": False, "method": "bb-thread-tell", "reason": "bb binary not found on PATH"}
+
+    target = req.get("target") or {}
+    thread_id = (target.get("thread_id") or "").strip()
+    if not thread_id:
+        return {"delivered": False, "method": "bb-thread-tell", "reason": "missing target.thread_id"}
+
+    current_thread = os.environ.get("BB_THREAD_ID", "").strip()
+    if current_thread and thread_id == current_thread:
+        return {
+            "delivered": False,
+            "method": "bb-thread-tell",
+            "reason": "target is the current active BB thread (skipping self-delivery)",
+        }
+
+    msg = format_report_message(req)
+    args = [
+        bb_bin, "thread", "tell",
+        thread_id,
+        "--mode", "steer-if-supported",
+        "--message-file", "-",
+        "--json",
+    ]
+    cmd_str = " ".join(shlex.quote(a) for a in args)
+    if req.get("dry_run"):
+        return {"delivered": True, "method": "bb-thread-tell", "command": cmd_str}
+
+    res = run_cmd(args, stdin_text=msg + "\n")
+    parsed = None
+    if res.stdout.strip():
+        try:
+            parsed = json.loads(res.stdout)
+        except json.JSONDecodeError:
+            parsed = None
+
+    if res.returncode != 0 or (isinstance(parsed, dict) and parsed.get("ok") is False):
+        detail = ""
+        if isinstance(parsed, dict) and isinstance(parsed.get("error"), dict):
+            detail = parsed["error"].get("message") or ""
+        if not detail:
+            detail = (res.stderr or res.stdout).strip() or f"exit status {res.returncode}"
+        return {
+            "delivered": False,
+            "method": "bb-thread-tell",
+            "reason": f"bb thread tell failed: {detail}",
+            "command": cmd_str,
+        }
+
+    return {
+        "delivered": True,
+        "method": "bb-thread-tell",
+        "command": cmd_str,
+        "meta": parsed if isinstance(parsed, dict) else None,
+    }
+
+
 def main():
     if len(sys.argv) < 2:
-        sys.stderr.write("usage: hof-runner-bb <status|prepare|launch>\n")
+        sys.stderr.write("usage: hof-runner-bb <status|prepare|launch|report>\n")
         sys.exit(2)
 
     sub = sys.argv[1]
@@ -430,6 +552,8 @@ def main():
             out = handle_prepare(req)
         elif sub == "launch":
             out = handle_launch(req)
+        elif sub == "report":
+            out = handle_report(req)
         else:
             raise RuntimeError(f"unknown subcommand: {sub}")
     except Exception as exc:

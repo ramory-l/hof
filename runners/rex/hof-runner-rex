@@ -20,8 +20,8 @@ def find_rex():
     return None
 
 
-def run_cmd(args, cwd=None):
-    return subprocess.run(args, cwd=cwd, capture_output=True, text=True)
+def run_cmd(args, cwd=None, stdin_text=None):
+    return subprocess.run(args, cwd=cwd, input=stdin_text, capture_output=True, text=True)
 
 
 def list_sessions(rex_bin):
@@ -43,15 +43,38 @@ def list_sessions(rex_bin):
     return out
 
 
+def format_report_message(req):
+    status = (req.get("status") or "done").strip().upper()
+    handoff_id = (req.get("handoff_id") or "").strip()
+    title = (req.get("title") or "").strip()
+    summary = (req.get("summary") or "").strip()
+    report_file = (req.get("report_file") or "").strip()
+    header = f"[hof report: {status}]"
+    if title:
+        header += f" {title}"
+    if handoff_id:
+        header += f" ({handoff_id})"
+    lines = [header]
+    if summary:
+        lines.append(summary)
+    if report_file:
+        lines.append(f"Full report: {report_file}")
+    return "\n".join(lines)
+
+
 def handle_status(_req):
     rex_bin = find_rex()
-    in_rex = bool(os.environ.get("REX_BLOCK", "").strip())
+    rex_block = os.environ.get("REX_BLOCK", "").strip()
+    in_rex = bool(rex_block)
     base = {
         "available": False,
         "active": in_rex,
+        "supports_report": True,
         "description": "Launch an agent in Rex (tab inside Rex or new session)",
         "needs_agent": True,
     }
+    if in_rex:
+        base["parent_target"] = {"block_id": rex_block}
     if not rex_bin:
         base["reason"] = "rex binary not found on PATH or in /Applications/Rex.app"
         return base
@@ -61,6 +84,16 @@ def handle_status(_req):
         detail = (who.stderr or who.stdout).strip() or "rex server unavailable"
         base["reason"] = detail
         return base
+
+    if in_rex:
+        try:
+            who_data = json.loads(who.stdout)
+            if isinstance(who_data, dict):
+                sid = (who_data.get("session_id") or "").strip()
+                if sid:
+                    base["parent_target"]["session_id"] = sid
+        except json.JSONDecodeError:
+            pass
 
     sessions = list_sessions(rex_bin)
     labels = [s["label"] for s in sessions]
@@ -99,6 +132,13 @@ def handle_launch(req):
     session = (opts.get("session") or "").strip()
     in_rex = bool(os.environ.get("REX_BLOCK", "").strip())
     dry_run = bool(req.get("dry_run"))
+    env_map = req.get("env") or {}
+
+    env_flags = []
+    for k in sorted(env_map.keys()):
+        v = env_map[k]
+        if k and v is not None:
+            env_flags.extend(["--env", f"{k}={v}"])
 
     if session:
         args = [
@@ -108,6 +148,7 @@ def handle_launch(req):
             "--cwd", work_dir,
             "--interactive",
             "--keep-open",
+            *env_flags,
             "--json",
             "--",
             *agent_cmd,
@@ -119,6 +160,7 @@ def handle_launch(req):
             "--cwd", work_dir,
             "--interactive",
             "--keep-open",
+            *env_flags,
             "--json",
             "--",
             *agent_cmd,
@@ -130,6 +172,7 @@ def handle_launch(req):
             "--cwd", work_dir,
             "--interactive",
             "--keep-open",
+            *env_flags,
             "--json",
             "--",
             *agent_cmd,
@@ -170,9 +213,62 @@ def handle_launch(req):
     }
 
 
+def handle_report(req):
+    rex_bin = find_rex()
+    if not rex_bin:
+        return {"delivered": False, "method": "rex-send", "reason": "rex binary not found on PATH or in /Applications/Rex.app"}
+
+    target = req.get("target") or {}
+    block_id = (target.get("block_id") or "").strip()
+    if not block_id:
+        return {"delivered": False, "method": "rex-send", "reason": "missing target.block_id"}
+
+    current_block = os.environ.get("REX_BLOCK", "").strip()
+    if current_block and block_id == current_block:
+        return {
+            "delivered": False,
+            "method": "rex-send",
+            "reason": "target is the current active Rex block (skipping self-delivery)",
+        }
+
+    msg = format_report_message(req)
+    # Pass -s <block_id> so cross-session and non-Rex delivery targets the session
+    # currently holding block_id (even if the tab moved to another session).
+    send_args = [rex_bin, "send", "--submit", "-s", block_id, "-b", block_id]
+    cmd_str = " ".join(shlex.quote(a) for a in send_args)
+    if req.get("dry_run"):
+        return {"delivered": True, "method": "rex-send", "command": cmd_str}
+
+    inspect_res = run_cmd([rex_bin, "block", "inspect", "-s", block_id, block_id, "--json"])
+    if inspect_res.returncode != 0:
+        detail = (inspect_res.stderr or inspect_res.stdout).strip() or f"exit status {inspect_res.returncode}"
+        return {
+            "delivered": False,
+            "method": "rex-send",
+            "reason": f"parent Rex block {block_id} is unavailable: {detail}",
+            "command": cmd_str,
+        }
+
+    send_res = run_cmd(send_args, stdin_text=msg + "\n")
+    if send_res.returncode != 0:
+        detail = (send_res.stderr or send_res.stdout).strip() or f"exit status {send_res.returncode}"
+        return {
+            "delivered": False,
+            "method": "rex-send",
+            "reason": f"rex send failed: {detail}",
+            "command": cmd_str,
+        }
+
+    return {
+        "delivered": True,
+        "method": "rex-send",
+        "command": cmd_str,
+    }
+
+
 def main():
     if len(sys.argv) < 2:
-        sys.stderr.write("usage: hof-runner-rex <status|prepare|launch>\n")
+        sys.stderr.write("usage: hof-runner-rex <status|prepare|launch|report>\n")
         sys.exit(2)
 
     sub = sys.argv[1]
@@ -186,6 +282,8 @@ def main():
             out = handle_prepare(req)
         elif sub == "launch":
             out = handle_launch(req)
+        elif sub == "report":
+            out = handle_report(req)
         else:
             raise RuntimeError(f"unknown subcommand: {sub}")
     except Exception as exc:

@@ -74,8 +74,8 @@ agents:
 # Discover target git metadata, skills, CLI agents, and installed runner plugins
 hof discover --dir /path/to/repo --json
 
-# Save a handoff Markdown document from stdin
-hof save --dir /path/to/repo --title "Implement auth" --json <<'EOF'
+# Save a handoff Markdown document from stdin (captures active parent session; --report defaults to brief)
+hof save --dir /path/to/repo --title "Implement auth" --report brief --json <<'EOF'
 # Handoff: Implement auth
 ...
 EOF
@@ -85,13 +85,21 @@ hof launch --runner rex --agent pi --file <id> --ignore higgsfield,cloudflare --
 hof launch --runner bb --opt env=worktree --opt mode=root --opt provider=codex --file <id> --json
 hof launch --runner manual --file <id> --json
 
+# Report completion or blockers back to the parent session (auto-resolves --id from $HOF_HANDOFF_ID or cwd,
+# persists to store_dir/reports/, auto-unmounts persistent skills on done, and delivers via parent runner)
+hof report --status done --summary "Implemented auth and tests" --json
+hof report --status blocked --summary "Waiting for OAuth credentials" --from-file - <<'EOF'
+...
+EOF
+
 # Mount / inspect / remove project-scoped skills directly
 hof mount --dir /path/to/repo --ignore higgsfield
 hof mounts
 hof unmount --dir /path/to/repo
 hof unmount --all
 
-# Inspect and clean saved handoff documents
+# Inspect saved reports and handoffs
+hof reports --id <handoff-id> --json
 hof list
 hof show <id-or-path>
 hof clean --older-than 7d

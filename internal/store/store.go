@@ -14,14 +14,44 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
+// Report mode constants controlling how a child session should report back.
+const (
+	ReportModeBrief    = "brief"
+	ReportModeDetailed = "detailed"
+	ReportModeNone     = "none"
+)
+
+// ParentRef identifies the parent runner session that created or launched a handoff.
+type ParentRef struct {
+	Runner string         `yaml:"runner" json:"runner"`
+	Target map[string]any `yaml:"target,omitempty" json:"target,omitempty"`
+}
+
+// Valid reports whether ParentRef specifies a non-empty runner ID.
+func (p *ParentRef) Valid() bool {
+	return p != nil && strings.TrimSpace(p.Runner) != ""
+}
+
+// ValidateReportMode normalizes and validates a report mode value.
+func ValidateReportMode(raw string) (string, error) {
+	m := strings.ToLower(strings.TrimSpace(raw))
+	switch m {
+	case ReportModeBrief, ReportModeDetailed, ReportModeNone:
+		return m, nil
+	default:
+		return "", fmt.Errorf("invalid report mode %q (expected brief, detailed, or none)", raw)
+	}
+}
+
 // Meta stores structured handoff metadata in YAML frontmatter.
 type Meta struct {
-	ID           string    `yaml:"id" json:"id"`
-	CreatedAt    time.Time `yaml:"created_at" json:"created_at"`
-	Title        string    `yaml:"title,omitempty" json:"title,omitempty"`
-	TargetDir    string    `yaml:"target_dir,omitempty" json:"target_dir,omitempty"`
-	SourceDir    string    `yaml:"source_dir,omitempty" json:"source_dir,omitempty"`
-	SourceThread string    `yaml:"source_thread,omitempty" json:"source_thread,omitempty"`
+	ID         string     `yaml:"id" json:"id"`
+	CreatedAt  time.Time  `yaml:"created_at" json:"created_at"`
+	Title      string     `yaml:"title,omitempty" json:"title,omitempty"`
+	TargetDir  string     `yaml:"target_dir,omitempty" json:"target_dir,omitempty"`
+	SourceDir  string     `yaml:"source_dir,omitempty" json:"source_dir,omitempty"`
+	Parent     *ParentRef `yaml:"parent,omitempty" json:"parent,omitempty"`
+	ReportMode string     `yaml:"report_mode,omitempty" json:"report_mode,omitempty"`
 }
 
 // Document represents a saved handoff file.
@@ -33,12 +63,13 @@ type Document struct {
 
 // SaveInput holds parameters for saving a new handoff document.
 type SaveInput struct {
-	Title        string
-	TargetDir    string
-	SourceDir    string
-	SourceThread string
-	Body         string
-	Now          time.Time
+	Title      string
+	TargetDir  string
+	SourceDir  string
+	Parent     *ParentRef
+	ReportMode string
+	Body       string
+	Now        time.Time
 }
 
 // Save writes a handoff Markdown document into storeDir with YAML frontmatter.
@@ -74,13 +105,31 @@ func Save(storeDir string, in SaveInput) (Document, error) {
 		filePath = filepath.Join(storeDir, id+".md")
 	}
 
+	reportMode := ""
+	if strings.TrimSpace(in.ReportMode) != "" {
+		var err error
+		reportMode, err = ValidateReportMode(in.ReportMode)
+		if err != nil {
+			return Document{}, err
+		}
+	}
+
+	var parent *ParentRef
+	if in.Parent.Valid() {
+		parent = &ParentRef{
+			Runner: strings.TrimSpace(in.Parent.Runner),
+			Target: in.Parent.Target,
+		}
+	}
+
 	meta := Meta{
-		ID:           id,
-		CreatedAt:    now.Truncate(time.Second),
-		Title:        strings.TrimSpace(in.Title),
-		TargetDir:    strings.TrimSpace(in.TargetDir),
-		SourceDir:    strings.TrimSpace(in.SourceDir),
-		SourceThread: strings.TrimSpace(in.SourceThread),
+		ID:         id,
+		CreatedAt:  now.Truncate(time.Second),
+		Title:      strings.TrimSpace(in.Title),
+		TargetDir:  strings.TrimSpace(in.TargetDir),
+		SourceDir:  strings.TrimSpace(in.SourceDir),
+		Parent:     parent,
+		ReportMode: reportMode,
 	}
 
 	fmBytes, err := yaml.Marshal(meta)
@@ -201,39 +250,49 @@ func List(storeDir string, limit int) ([]Document, error) {
 	return docs, nil
 }
 
-// Clean deletes stored handoff Markdown files older than olderThan.
+// Clean deletes stored handoff Markdown files, launch sidecars, and reports older than olderThan.
 func Clean(storeDir string, olderThan time.Duration, dryRun bool, now time.Time) ([]string, error) {
 	if now.IsZero() {
 		now = time.Now()
 	}
-	entries, err := os.ReadDir(storeDir)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, nil
+	cutoff := now.Add(-olderThan)
+	var removed []string
+
+	if entries, err := os.ReadDir(storeDir); err == nil {
+		for _, entry := range entries {
+			if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".md") {
+				continue
+			}
+			fullPath := filepath.Join(storeDir, entry.Name())
+			doc, err := Load(storeDir, fullPath)
+			if err != nil {
+				continue
+			}
+			if olderThan == 0 || doc.CreatedAt.Before(cutoff) {
+				if !dryRun {
+					if err := os.Remove(fullPath); err != nil {
+						return nil, fmt.Errorf("remove %s: %w", fullPath, err)
+					}
+				}
+				removed = append(removed, fullPath)
+			}
 		}
+	} else if !errors.Is(err, os.ErrNotExist) {
 		return nil, fmt.Errorf("read store dir %s: %w", storeDir, err)
 	}
 
-	cutoff := now.Add(-olderThan)
-	var removed []string
-	for _, entry := range entries {
-		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".md") {
-			continue
-		}
-		fullPath := filepath.Join(storeDir, entry.Name())
-		doc, err := Load(storeDir, fullPath)
-		if err != nil {
-			continue
-		}
-		if olderThan == 0 || doc.CreatedAt.Before(cutoff) {
-			if !dryRun {
-				if err := os.Remove(fullPath); err != nil {
-					return nil, fmt.Errorf("remove %s: %w", fullPath, err)
-				}
-			}
-			removed = append(removed, fullPath)
-		}
+	reportRemoved, err := cleanReports(storeDir, olderThan, cutoff, dryRun)
+	if err != nil {
+		return nil, err
 	}
+	removed = append(removed, reportRemoved...)
+
+	launchRemoved, err := cleanLaunches(storeDir, olderThan, cutoff, dryRun)
+	if err != nil {
+		return nil, err
+	}
+	removed = append(removed, launchRemoved...)
+
 	sort.Strings(removed)
 	return removed, nil
 }

@@ -167,6 +167,10 @@ func (a *App) Run(args []string) error {
 		return a.runSave(ctx, cfg, cmdArgs)
 	case "launch":
 		return a.runLaunch(ctx, cfg, cmdArgs)
+	case "report":
+		return a.runReport(ctx, cfg, cmdArgs)
+	case "reports":
+		return a.runReports(cfg, cmdArgs)
 	case "install":
 		return a.runInstall(ctx, cfg, cmdArgs)
 	case "runner":
@@ -232,6 +236,9 @@ func (a *App) runDiscover(ctx context.Context, cfg config.Resolved, args []strin
 	}
 	fmt.Fprintln(out)
 	fmt.Fprintf(out, "Default:  %s (resolved -> %s)\n", res.DefaultRunner, res.ResolvedRunner)
+	if res.ActiveParent.Valid() {
+		fmt.Fprintf(out, "Parent:   %s\n", res.ActiveParent.Runner)
+	}
 	if res.Skills != nil {
 		fmt.Fprintf(out, "Skills:   %d available from %s (mounted=%d, default_ignore=%d)\n",
 			len(res.Skills.Available), res.Skills.Source, len(res.Skills.Mounted), len(res.Skills.DefaultIgnore))
@@ -245,6 +252,9 @@ func (a *App) runDiscover(ctx context.Context, cfg config.Resolved, args []strin
 		var tags []string
 		if r.Active {
 			tags = append(tags, "active")
+		}
+		if r.SupportsReport {
+			tags = append(tags, "report")
 		}
 		if r.IsDefault {
 			tags = append(tags, "default")
@@ -278,9 +288,15 @@ func (a *App) runSave(ctx context.Context, cfg config.Resolved, args []string) e
 	fs := newFlagSet("save", a.stderr())
 	dir := fs.String("dir", "", "Target directory for the handoff (defaults to current working directory)")
 	title := fs.String("title", "", "Short descriptive title for the handoff")
+	reportMode := fs.String("report", store.ReportModeBrief, "Child report mode: brief, detailed, or none")
 	fromFile := fs.String("from-file", "-", "Read handoff markdown from path or '-' for stdin")
 	asJSON := fs.Bool("json", false, "Output JSON")
 	if err := parseFlags(fs, args); err != nil {
+		return err
+	}
+
+	validMode, err := store.ValidateReportMode(*reportMode)
+	if err != nil {
 		return err
 	}
 
@@ -303,12 +319,14 @@ func (a *App) runSave(ctx context.Context, cfg config.Resolved, args []string) e
 	}
 
 	sourceDir, _ := os.Getwd()
+	parent := plugin.DetectParent(ctx, cfg, target)
 	doc, err := store.Save(cfg.StoreDir, store.SaveInput{
-		Title:        *title,
-		TargetDir:    target.Dir,
-		SourceDir:    sourceDir,
-		SourceThread: strings.TrimSpace(a.getenv()("BB_THREAD_ID")),
-		Body:         string(bodyBytes),
+		Title:      *title,
+		TargetDir:  target.Dir,
+		SourceDir:  sourceDir,
+		Parent:     parent,
+		ReportMode: validMode,
+		Body:       string(bodyBytes),
 	})
 	if err != nil {
 		return err
@@ -318,7 +336,13 @@ func (a *App) runSave(ctx context.Context, cfg config.Resolved, args []string) e
 	if *asJSON {
 		return writeJSON(a.stdout(), doc)
 	}
-	fmt.Fprintf(a.stdout(), "Saved handoff %s\nFile: %s\nTarget: %s\n", doc.ID, doc.File, doc.TargetDir)
+	fmt.Fprintf(a.stdout(), "Saved handoff %s\nFile:   %s\nTarget: %s\n", doc.ID, doc.File, doc.TargetDir)
+	if doc.Parent.Valid() {
+		fmt.Fprintf(a.stdout(), "Parent: %s\n", doc.Parent.Runner)
+	}
+	if doc.ReportMode != "" {
+		fmt.Fprintf(a.stdout(), "Report: %s\n", doc.ReportMode)
+	}
 	return nil
 }
 
@@ -329,6 +353,7 @@ func (a *App) runLaunch(ctx context.Context, cfg config.Resolved, args []string)
 	dir := fs.String("dir", "", "Target directory override (defaults to handoff target_dir or cwd)")
 	title := fs.String("title", "", "Session title override")
 	agent := fs.String("agent", "", "Configured CLI agent ID for terminal runner plugins")
+	reportMode := fs.String("report", "", "Child report mode override: brief, detailed, or none")
 	var opts kvFlag
 	fs.Var(&opts, "opt", "Runner option as key=value (repeatable)")
 	fs.Var(&opts, "var", "Alias for --opt")
@@ -353,6 +378,7 @@ func (a *App) runLaunch(ctx context.Context, cfg config.Resolved, args []string)
 		TargetDir:    *dir,
 		Title:        *title,
 		Agent:        *agent,
+		ReportMode:   *reportMode,
 		Options:      opts,
 		IgnoreSkills: ignoreSkills,
 		OnlySkills:   onlySkills,
@@ -372,6 +398,15 @@ func (a *App) runLaunch(ctx context.Context, cfg config.Resolved, args []string)
 		fmt.Fprintf(out, "[dry-run] runner=%s target=%s\n", res.Runner, res.TargetDir)
 	} else {
 		fmt.Fprintf(out, "Launched via %s in %s\n", res.Runner, res.WorkDir)
+	}
+	if res.HandoffID != "" {
+		fmt.Fprintf(out, "Handoff: %s\n", res.HandoffID)
+	}
+	if res.Parent.Valid() {
+		fmt.Fprintf(out, "Parent:  %s\n", res.Parent.Runner)
+	}
+	if res.ReportMode != "" {
+		fmt.Fprintf(out, "Report:  %s\n", res.ReportMode)
 	}
 	if res.Ref != "" {
 		fmt.Fprintf(out, "Ref:     %s\n", res.Ref)
@@ -401,6 +436,122 @@ func (a *App) runLaunch(ctx context.Context, cfg config.Resolved, args []string)
 		for k, v := range res.Commands {
 			fmt.Fprintf(out, "  [%s] %s\n", k, v)
 		}
+	}
+	return nil
+}
+
+func (a *App) runReport(ctx context.Context, cfg config.Resolved, args []string) error {
+	fs := newFlagSet("report", a.stderr())
+	handoffID := fs.String("id", "", "Handoff ID (defaults to $HOF_HANDOFF_ID or latest handoff matching cwd)")
+	status := fs.String("status", "", "Report status: done or blocked (required)")
+	summary := fs.String("summary", "", "Concise summary of work completed or blocker")
+	fromFile := fs.String("from-file", "", "Read detailed report markdown from path or '-' for stdin")
+	dir := fs.String("dir", "", "Working directory override for auto-resolving --id (defaults to cwd)")
+	keepSkills := fs.Bool("keep-skills", false, "Do not automatically unmount skills on --status done")
+	noDeliver := fs.Bool("no-deliver", false, "Persist report file only without notifying parent runner")
+	dryRun := fs.Bool("dry-run", false, "Preview report persistence, skill cleanup, and delivery without side effects")
+	asJSON := fs.Bool("json", false, "Output JSON")
+	if err := parseFlags(fs, args); err != nil {
+		return err
+	}
+	if strings.TrimSpace(*status) == "" {
+		return errors.New("flag --status is required (done or blocked)")
+	}
+
+	var body string
+	if strings.TrimSpace(*fromFile) != "" {
+		var bodyBytes []byte
+		var err error
+		if *fromFile == "-" {
+			bodyBytes, err = io.ReadAll(a.stdin())
+		} else {
+			bodyBytes, err = os.ReadFile(*fromFile)
+		}
+		if err != nil {
+			return fmt.Errorf("read report body: %w", err)
+		}
+		body = string(bodyBytes)
+	}
+
+	res, err := plugin.Report(ctx, cfg, plugin.ReportRequest{
+		HandoffID:  *handoffID,
+		Status:     *status,
+		Summary:    *summary,
+		Body:       body,
+		WorkDir:    *dir,
+		KeepSkills: *keepSkills,
+		NoDeliver:  *noDeliver,
+		DryRun:     *dryRun,
+		Getenv:     a.getenv(),
+	})
+	if err != nil {
+		return err
+	}
+
+	if *asJSON {
+		return writeJSON(a.stdout(), res)
+	}
+
+	out := a.stdout()
+	rep := res.Report
+	if res.DryRun {
+		fmt.Fprintf(out, "[dry-run] report status=%s handoff=%s\n", rep.Status, rep.HandoffID)
+	} else {
+		fmt.Fprintf(out, "Reported %s for handoff %s\n", rep.Status, rep.HandoffID)
+	}
+	fmt.Fprintf(out, "Report:   %s\n", rep.ID)
+	fmt.Fprintf(out, "File:     %s\n", rep.File)
+	if rep.Delivered {
+		method := rep.DeliveryMethod
+		if method == "" {
+			method = "report"
+		}
+		fmt.Fprintf(out, "Delivery: delivered via %s (%s)\n", rep.DeliveryRunner, method)
+	} else {
+		reason := rep.DeliveryReason
+		if reason == "" {
+			reason = "file-only"
+		}
+		fmt.Fprintf(out, "Delivery: not delivered (%s)\n", reason)
+	}
+	if len(rep.UnmountedSkills) > 0 {
+		fmt.Fprintf(out, "Cleanup:  unmounted %d skill(s) (%s)\n", len(rep.UnmountedSkills), strings.Join(rep.UnmountedSkills, ", "))
+	}
+	if res.UnmountError != "" {
+		fmt.Fprintf(out, "Cleanup:  warning: %s\n", res.UnmountError)
+	}
+	return nil
+}
+
+func (a *App) runReports(cfg config.Resolved, args []string) error {
+	fs := newFlagSet("reports", a.stderr())
+	handoffID := fs.String("id", "", "Filter reports by handoff ID")
+	limit := fs.Int("limit", 20, "Maximum number of reports to list (0 = all)")
+	asJSON := fs.Bool("json", false, "Output JSON")
+	if err := parseFlags(fs, args); err != nil {
+		return err
+	}
+
+	reports, err := store.ListReports(cfg.StoreDir, *handoffID, *limit)
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		if reports == nil {
+			reports = []store.Report{}
+		}
+		return writeJSON(a.stdout(), reports)
+	}
+	if len(reports) == 0 {
+		fmt.Fprintln(a.stdout(), "No saved reports.")
+		return nil
+	}
+	for _, r := range reports {
+		delivery := "saved"
+		if r.Delivered {
+			delivery = "delivered"
+		}
+		fmt.Fprintf(a.stdout(), "%s  %-7s  %-9s  %s  %s\n", r.ID, r.Status, delivery, r.HandoffID, r.Summary)
 	}
 	return nil
 }
@@ -730,14 +881,37 @@ func (a *App) runShow(cfg config.Resolved, args []string) error {
 	if err != nil {
 		return err
 	}
+	reports, _ := store.ListReports(cfg.StoreDir, doc.ID, 0)
 	if *asJSON {
-		return writeJSON(a.stdout(), doc)
+		type showJSON struct {
+			store.Document
+			Reports []store.Report `json:"reports,omitempty"`
+		}
+		return writeJSON(a.stdout(), showJSON{Document: doc, Reports: reports})
 	}
 	if *raw {
 		fmt.Fprint(a.stdout(), doc.Body)
 		return nil
 	}
-	fmt.Fprintf(a.stdout(), "ID:     %s\nFile:   %s\nTarget: %s\nTitle:  %s\n\n%s", doc.ID, doc.File, doc.TargetDir, doc.Title, doc.Body)
+	out := a.stdout()
+	fmt.Fprintf(out, "ID:     %s\nFile:   %s\nTarget: %s\nTitle:  %s\n", doc.ID, doc.File, doc.TargetDir, doc.Title)
+	if doc.Parent.Valid() {
+		fmt.Fprintf(out, "Parent: %s\n", doc.Parent.Runner)
+	}
+	if doc.ReportMode != "" {
+		fmt.Fprintf(out, "Report: %s\n", doc.ReportMode)
+	}
+	fmt.Fprintf(out, "\n%s", doc.Body)
+	if len(reports) > 0 {
+		fmt.Fprintln(out, "\nReports:")
+		for _, r := range reports {
+			delivery := "saved"
+			if r.Delivered {
+				delivery = "delivered"
+			}
+			fmt.Fprintf(out, "  [%s/%s] %s (%s)\n", r.Status, delivery, r.Summary, r.File)
+		}
+	}
 	return nil
 }
 
@@ -848,12 +1022,16 @@ Handoff:
   discover [--dir <path>] [--json]
       Inspect target directory, configured skills, CLI agents, and installed runner plugins.
 
-  save [--dir <path>] [--title <title>] [--from-file <path|->] [--json]
-      Save a handoff Markdown document with frontmatter into store_dir ($TMPDIR/hof).
+  save [--dir <path>] [--title <title>] [--report <brief|detailed|none>] [--from-file <path|->] [--json]
+      Save a handoff Markdown document with frontmatter (including active parent session) into store_dir ($TMPDIR/hof).
 
-  launch [--runner <id>] --file <id-or-path> [--agent <id>] [--opt k=v]... [--ignore a,b | --only a,b | --no-skills] [--dry-run] [--json]
+  launch [--runner <id>] --file <id-or-path> [--agent <id>] [--report <brief|detailed|none>] [--opt k=v]... [--ignore a,b | --only a,b | --no-skills] [--dry-run] [--json]
       Prepare environment, mount filtered skills, and launch a new session via the runner plugin.
 
+  report [--id <id>] --status <done|blocked> [--summary <text>] [--from-file <path|->] [--keep-skills] [--no-deliver] [--dry-run] [--json]
+      Persist a child-to-parent report, auto-unmount persistent skills on done, and deliver to the parent runner.
+
+  reports [--id <handoff-id>] [--limit <n>] [--json]
   list [--limit <n>] [--json]
   show <id-or-path> [--raw] [--json]
   clean [--older-than <7d>] [--dry-run] [--json]

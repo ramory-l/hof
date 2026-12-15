@@ -428,3 +428,285 @@ func bbMetaProjectID(disc DiscoverResult) string {
 	}
 	return ""
 }
+
+func TestUniversalParentReportingCrossRunnerCleanupAndFallback(t *testing.T) {
+	root := repoRoot(t)
+	pluginsDir := t.TempDir()
+	storeDir := t.TempDir()
+	skillsSrc := t.TempDir()
+	targetDir := t.TempDir()
+	worktreeDir := t.TempDir()
+	fakeBinDir := t.TempDir()
+	logFile := filepath.Join(t.TempDir(), "calls.log")
+
+	writeSkill(t, skillsSrc, "tdd")
+	writeSkill(t, skillsSrc, "cloudflare")
+
+	writeFakeBin(t, fakeBinDir, "pi", `echo "pi $@"`)
+	writeFakeBin(t, fakeBinDir, "rex", `
+echo "rex $*" >> "`+logFile+`"
+case "$1" in
+  whoami) echo '{"rex_version":"1.0","session_id":"sess_parent"}' ;;
+  ls) echo '{"sessions":[{"session_id":"sess_parent","label":"Onboarding"}]}' ;;
+  new) echo '{"session_id":"s_new","window_id":"w_new"}' ;;
+  window) echo '{"session_id":"sess_parent","window_id":"w_tab"}' ;;
+  block) echo '{"block":{"id":"block:parent"}}' ;;
+  send) cat >> "`+logFile+`"; echo "" ;;
+  *) echo "unexpected rex args: $*" >&2; exit 1 ;;
+esac
+`)
+	writeFakeBin(t, fakeBinDir, "bb", `
+echo "bb $*" >> "`+logFile+`"
+case "$1 $2" in
+  "status --json") echo '{"serverId":"srv_1"}' ;;
+  "project list") echo '[{"id":"proj_demo","name":"demo","sources":[{"path":"`+targetDir+`"}]}]' ;;
+  "provider list") echo '[{"id":"codex","available":true}]' ;;
+  "environment create") echo '{"id":"env_wt1","path":"`+worktreeDir+`"}' ;;
+  "thread spawn") echo '{"id":"thr_child"}' ;;
+  "thread tell") cat >> "`+logFile+`"; echo '{"ok":true,"id":"msg_1"}' ;;
+  *) echo "unexpected bb args: $*" >&2; exit 1 ;;
+esac
+`)
+	writeFakeBin(t, fakeBinDir, "tmux", `
+echo "tmux $*" >> "`+logFile+`"
+case "$1" in
+  -S) shift; shift ;;
+esac
+case "$1" in
+  new-window|new-session) echo "" ;;
+  display-message) echo "%5" ;;
+  load-buffer) cat >> "`+logFile+`" ;;
+  paste-buffer|send-keys|delete-buffer) echo "" ;;
+  *) echo "unexpected tmux args: $*" >&2; exit 1 ;;
+esac
+`)
+	writeFakeBin(t, fakeBinDir, "zellij", `
+echo "zellij $*" >> "`+logFile+`"
+case "$1" in
+  --session) shift; shift ;;
+esac
+case "$1" in
+  list-sessions) echo "main-sess [Created 1m ago]" ;;
+  action)
+    if [ "$2" = "list-panes" ]; then
+      echo '[{"id":"terminal_1","exited":false},{"id":"terminal_2","exited":false}]'
+    else
+      echo ""
+    fi
+    ;;
+  *) echo "unexpected zellij args: $*" >&2; exit 1 ;;
+esac
+`)
+
+	t.Setenv("PATH", fakeBinDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("REX_BLOCK", "block:parent")
+	t.Setenv("BB_THREAD_ID", "")
+	t.Setenv("TMUX", "")
+	t.Setenv("TMUX_PANE", "")
+	t.Setenv("ZELLIJ", "")
+	t.Setenv("ZELLIJ_SESSION_NAME", "")
+	t.Setenv("ZELLIJ_PANE_ID", "")
+
+	cfg := config.Resolved{
+		DefaultRunner: "auto",
+		StoreDir:      storeDir,
+		PluginsDir:    pluginsDir,
+		Skills: config.SkillsConfig{
+			Source: skillsSrc,
+		},
+		Agents: map[string]config.AgentSpec{
+			"pi": {Binary: "pi", Args: []string{"--name", "{{.Title}}", "@{{.File}}", "{{.Prompt}}"}},
+		},
+	}
+
+	ctx := context.Background()
+	for _, name := range []string{"rex", "bb", "tmux", "zellij"} {
+		p := filepath.Join(root, "runners", name, "hof-runner-"+name)
+		if _, err := Install(ctx, cfg, InstallOptions{Source: p}); err != nil {
+			t.Fatalf("Install(%s) error = %v", name, err)
+		}
+	}
+
+	// 1. DetectParent finds active rex with block_id + session_id.
+	target, err := ResolveTarget(ctx, targetDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parent := DetectParent(ctx, cfg, target)
+	if parent == nil || parent.Runner != "rex" || parent.Target["block_id"] != "block:parent" || parent.Target["session_id"] != "sess_parent" {
+		t.Fatalf("DetectParent = %+v, want rex/block:parent", parent)
+	}
+
+	// 2. Save handoff with rex parent, launch child in rex (persistent checkout, mounts tdd).
+	doc, err := store.Save(storeDir, store.SaveInput{
+		Title:      "Persistent task",
+		TargetDir:  targetDir,
+		Parent:     parent,
+		ReportMode: store.ReportModeBrief,
+		Body:       "# Handoff\n\nDo the work.\n",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	launchRes, err := Launch(ctx, cfg, LaunchRequest{
+		Runner:       "rex",
+		Doc:          doc,
+		Agent:        "pi",
+		IgnoreSkills: []string{"cloudflare"},
+	})
+	if err != nil {
+		t.Fatalf("Launch(rex) error = %v", err)
+	}
+	if !strings.Contains(launchRes.Command, "HOF_HANDOFF_ID="+doc.ID) {
+		t.Errorf("rex command missing HOF_HANDOFF_ID env: %s", launchRes.Command)
+	}
+	if !strings.Contains(launchRes.Command, "hof report --id "+doc.ID) {
+		t.Errorf("rex command missing hof report prompt instruction: %s", launchRes.Command)
+	}
+
+	// 3. Report blocked from child pane (different REX_BLOCK): delivers to rex parent, keeps skills mounted.
+	t.Setenv("REX_BLOCK", "block:child")
+	blockedRes, err := Report(ctx, cfg, ReportRequest{
+		Status:  store.ReportStatusBlocked,
+		Summary: "Need API key",
+		WorkDir: targetDir,
+		Getenv:  func(string) string { return "" }, // forces cwd auto-resolve!
+	})
+	if err != nil {
+		t.Fatalf("Report(blocked) error = %v", err)
+	}
+	if !blockedRes.Report.Delivered || blockedRes.Report.DeliveryMethod != "rex-send" {
+		t.Fatalf("blockedRes.Report = %+v", blockedRes.Report)
+	}
+	if _, err := os.Stat(filepath.Join(targetDir, ".agents", "skills", "tdd", "SKILL.md")); err != nil {
+		t.Errorf("expected skills to remain mounted on blocked: %v", err)
+	}
+
+	// 4. Report done via $HOF_HANDOFF_ID: delivers to rex parent AND auto-unmounts skills.
+	doneRes, err := Report(ctx, cfg, ReportRequest{
+		Status:  store.ReportStatusDone,
+		Summary: "All tests pass",
+		WorkDir: targetDir,
+		Getenv:  func(k string) string { if k == "HOF_HANDOFF_ID" { return doc.ID }; return "" },
+	})
+	if err != nil {
+		t.Fatalf("Report(done) error = %v", err)
+	}
+	if !doneRes.Report.Delivered || !reflect.DeepEqual(doneRes.Report.UnmountedSkills, []string{"tdd"}) {
+		t.Fatalf("doneRes.Report = %+v", doneRes.Report)
+	}
+	if _, err := os.Stat(filepath.Join(targetDir, ".agents", "skills", "tdd")); !os.IsNotExist(err) {
+		t.Errorf("expected tdd to be unmounted after done")
+	}
+
+	// 5. Self-delivery guard in Rex: calling report from parent block skips delivery gracefully.
+	t.Setenv("REX_BLOCK", "block:parent")
+	selfRes, err := Report(ctx, cfg, ReportRequest{
+		HandoffID: doc.ID,
+		Status:    store.ReportStatusDone,
+		Summary:   "Self check",
+		WorkDir:   targetDir,
+	})
+	if err != nil {
+		t.Fatalf("Report(self) error = %v", err)
+	}
+	if selfRes.Report.Delivered || !strings.Contains(selfRes.Report.DeliveryReason, "self-delivery") {
+		t.Fatalf("expected self-delivery skip, got %+v", selfRes.Report)
+	}
+
+	// 6. Cross-runner: BB parent -> launches child via BB ephemeral worktree -> report delivers via bb thread tell, does NOT unmount ephemeral worktree.
+	t.Setenv("REX_BLOCK", "")
+	t.Setenv("BB_THREAD_ID", "thr_parent")
+	bbParent := DetectParent(ctx, cfg, target)
+	if bbParent == nil || bbParent.Runner != "bb" || bbParent.Target["thread_id"] != "thr_parent" {
+		t.Fatalf("DetectParent(bb) = %+v", bbParent)
+	}
+	bbDoc, err := store.Save(storeDir, store.SaveInput{
+		Title:     "BB worktree task",
+		TargetDir: targetDir,
+		Parent:    bbParent,
+		Body:      "# BB Task\n",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Launch(ctx, cfg, LaunchRequest{
+		Runner:       "bb",
+		Doc:          bbDoc,
+		Options:      map[string]string{"env": "worktree", "mode": "child"},
+		IgnoreSkills: []string{"cloudflare"},
+	}); err != nil {
+		t.Fatalf("Launch(bb) error = %v", err)
+	}
+	// Simulate child BB thread reporting back to parent BB thread.
+	t.Setenv("BB_THREAD_ID", "thr_child")
+	bbRep, err := Report(ctx, cfg, ReportRequest{
+		HandoffID: bbDoc.ID,
+		Status:    store.ReportStatusDone,
+		Summary:   "Worktree done",
+		WorkDir:   worktreeDir,
+	})
+	if err != nil {
+		t.Fatalf("Report(bb) error = %v", err)
+	}
+	if !bbRep.Report.Delivered || bbRep.Report.DeliveryMethod != "bb-thread-tell" {
+		t.Fatalf("bbRep.Report = %+v", bbRep.Report)
+	}
+	// Ephemeral worktree skills should NOT be unmounted.
+	if _, err := os.Stat(filepath.Join(worktreeDir, ".agents", "skills", "tdd", "SKILL.md")); err != nil {
+		t.Errorf("expected ephemeral worktree skills to remain untouched: %v", err)
+	}
+
+	// 7. tmux and zellij report delivery.
+	t.Setenv("BB_THREAD_ID", "")
+	t.Setenv("TMUX", "/tmp/tmux-1000/default,123,0")
+	t.Setenv("TMUX_PANE", "%5")
+	tmuxParent := DetectParent(ctx, cfg, target)
+	if tmuxParent == nil || tmuxParent.Runner != "tmux" || tmuxParent.Target["pane_id"] != "%5" {
+		t.Fatalf("DetectParent(tmux) = %+v", tmuxParent)
+	}
+	tmuxDoc, _ := store.Save(storeDir, store.SaveInput{Title: "Tmux task", TargetDir: targetDir, Parent: tmuxParent, Body: "# Tmux\n"})
+	t.Setenv("TMUX_PANE", "%9")
+	tmuxRep, err := Report(ctx, cfg, ReportRequest{HandoffID: tmuxDoc.ID, Status: store.ReportStatusDone, Summary: "Tmux ok", WorkDir: targetDir})
+	if err != nil || !tmuxRep.Report.Delivered || tmuxRep.Report.DeliveryMethod != "tmux-paste" {
+		t.Fatalf("tmuxRep = %+v, err = %v", tmuxRep, err)
+	}
+
+	t.Setenv("TMUX", "")
+	t.Setenv("TMUX_PANE", "")
+	t.Setenv("ZELLIJ", "0")
+	t.Setenv("ZELLIJ_SESSION_NAME", "main-sess")
+	t.Setenv("ZELLIJ_PANE_ID", "terminal_1")
+	zjParent := DetectParent(ctx, cfg, target)
+	if zjParent == nil || zjParent.Runner != "zellij" || zjParent.Target["session"] != "main-sess" || zjParent.Target["pane_id"] != "terminal_1" {
+		t.Fatalf("DetectParent(zellij) = %+v", zjParent)
+	}
+	zjDoc, _ := store.Save(storeDir, store.SaveInput{Title: "Zellij task", TargetDir: targetDir, Parent: zjParent, Body: "# Zellij\n"})
+	t.Setenv("ZELLIJ_PANE_ID", "terminal_2")
+	zjRep, err := Report(ctx, cfg, ReportRequest{HandoffID: zjDoc.ID, Status: store.ReportStatusDone, Summary: "Zellij ok", WorkDir: targetDir})
+	if err != nil || !zjRep.Report.Delivered || zjRep.Report.DeliveryMethod != "zellij-paste" {
+		t.Fatalf("zjRep = %+v, err = %v", zjRep, err)
+	}
+
+	// 8. Legacy 3-subcommand plugin (supports_report omitted): graceful fallback without error.
+	legacyPlugin := filepath.Join(pluginsDir, "hof-runner-legacy")
+	if err := os.WriteFile(legacyPlugin, []byte("#!/usr/bin/env bash\necho '{\"available\":true,\"active\":false}'\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	legacyDoc, _ := store.Save(storeDir, store.SaveInput{
+		Title:     "Legacy task",
+		TargetDir: targetDir,
+		Parent:    &store.ParentRef{Runner: "legacy", Target: map[string]any{"id": "1"}},
+		Body:      "# Legacy\n",
+	})
+	legacyRep, err := Report(ctx, cfg, ReportRequest{HandoffID: legacyDoc.ID, Status: store.ReportStatusDone, Summary: "Fallback ok", WorkDir: targetDir})
+	if err != nil {
+		t.Fatalf("Report(legacy) unexpected error = %v", err)
+	}
+	if legacyRep.Report.Delivered || !strings.Contains(legacyRep.Report.DeliveryReason, "does not support report") {
+		t.Fatalf("legacyRep.Report = %+v", legacyRep.Report)
+	}
+	if _, err := os.Stat(legacyRep.Report.File); err != nil {
+		t.Errorf("expected fallback report file to exist: %v", err)
+	}
+}
