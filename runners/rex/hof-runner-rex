@@ -9,6 +9,8 @@ import subprocess
 import sys
 
 MACOS_BUNDLE_REX = "/Applications/Rex.app/Contents/Helpers/Rex Server.rex/Contents/MacOS/rex"
+SPLIT_PLACEMENTS = ("right", "left", "below", "above")
+VALID_PLACEMENTS = ("window", *SPLIT_PLACEMENTS)
 
 
 def find_rex():
@@ -70,7 +72,7 @@ def handle_status(_req):
         "available": False,
         "active": in_rex,
         "supports_report": True,
-        "description": "Launch an agent in Rex (tab inside Rex or new session)",
+        "description": "Launch an agent in Rex (tab, split pane, or new session)",
         "needs_agent": True,
     }
     if in_rex:
@@ -100,10 +102,16 @@ def handle_status(_req):
     base["available"] = True
     base["options"] = [
         {
+            "name": "placement",
+            "description": "Where to open the agent: new tab/window or split pane relative to current pane",
+            "default": "window",
+            "choices": list(VALID_PLACEMENTS),
+        },
+        {
             "name": "session",
-            "description": "Existing Rex session label or ID (omit for current tab inside Rex, or a new session)",
+            "description": "Existing Rex session label or ID (omit for current session inside Rex, or a new session for window placement)",
             "choices": labels,
-        }
+        },
     ]
     base["meta"] = {
         "binary": rex_bin,
@@ -115,6 +123,18 @@ def handle_status(_req):
 
 def handle_prepare(_req):
     return {}
+
+
+def extract_first_block_id(parsed):
+    bid = parsed.get("block_id")
+    if isinstance(bid, str) and bid:
+        return bid
+    block_ids = parsed.get("block_ids")
+    if isinstance(block_ids, list):
+        for item in block_ids:
+            if isinstance(item, str) and item:
+                return item
+    return ""
 
 
 def handle_launch(req):
@@ -130,7 +150,13 @@ def handle_launch(req):
     title = (req.get("title") or os.path.basename(work_dir) or "handoff").strip()
     opts = req.get("options") or {}
     session = (opts.get("session") or "").strip()
-    in_rex = bool(os.environ.get("REX_BLOCK", "").strip())
+    placement = (opts.get("placement") or "window").strip().lower() or "window"
+    if placement not in VALID_PLACEMENTS:
+        raise RuntimeError(
+            f"invalid placement {placement!r}; expected one of: {', '.join(VALID_PLACEMENTS)}"
+        )
+    rex_block = os.environ.get("REX_BLOCK", "").strip()
+    in_rex = bool(rex_block)
     dry_run = bool(req.get("dry_run"))
     env_map = req.get("env") or {}
 
@@ -140,43 +166,30 @@ def handle_launch(req):
         if k and v is not None:
             env_flags.extend(["--env", f"{k}={v}"])
 
-    if session:
-        args = [
-            rex_bin, "window", "new",
-            "-s", session,
-            title,
-            "--cwd", work_dir,
-            "--interactive",
-            "--keep-open",
-            *env_flags,
-            "--json",
-            "--",
-            *agent_cmd,
-        ]
+    is_split = placement in SPLIT_PLACEMENTS
+    common_flags = ["--cwd", work_dir, "--interactive", "--keep-open", *env_flags]
+    if is_split:
+        if session:
+            target_flags = ["-s", session]
+        elif in_rex:
+            target_flags = ["-b", rex_block]
+        else:
+            raise RuntimeError(
+                f"rex split placement {placement!r} requires running inside Rex ($REX_BLOCK) or specifying --opt session=<session>"
+            )
+        prefix = [rex_bin, "split", "--split", placement, *target_flags]
+        extra_flags = ["--label", title]
+    elif session:
+        prefix = [rex_bin, "window", "new", "-s", session, title]
+        extra_flags = []
     elif in_rex:
-        args = [
-            rex_bin, "window", "new",
-            title,
-            "--cwd", work_dir,
-            "--interactive",
-            "--keep-open",
-            *env_flags,
-            "--json",
-            "--",
-            *agent_cmd,
-        ]
+        prefix = [rex_bin, "window", "new", title]
+        extra_flags = []
     else:
-        args = [
-            rex_bin, "new",
-            title,
-            "--cwd", work_dir,
-            "--interactive",
-            "--keep-open",
-            *env_flags,
-            "--json",
-            "--",
-            *agent_cmd,
-        ]
+        prefix = [rex_bin, "new", title]
+        extra_flags = []
+
+    args = [*prefix, *common_flags, *extra_flags, "--json", "--", *agent_cmd]
 
     cmd_str = " ".join(shlex.quote(a) for a in args)
     if dry_run:
@@ -197,10 +210,10 @@ def handle_launch(req):
             meta = parsed
             sid = parsed.get("session_id") or ""
             wid = parsed.get("window_id") or ""
-            bid = parsed.get("block_id") or ""
+            bid = extract_first_block_id(parsed)
             if sid and not session_out:
                 session_out = sid
-            ref = wid or sid or bid
+            ref = (bid or wid or sid) if is_split else (wid or sid or bid)
     except json.JSONDecodeError:
         pass
 

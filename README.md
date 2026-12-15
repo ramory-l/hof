@@ -82,6 +82,7 @@ EOF
 
 # Launch via default/active runner or explicit --runner (mounts filtered skills automatically)
 hof launch --runner rex --agent pi --file <id> --ignore higgsfield,cloudflare --json
+hof launch --runner rex --opt placement=right --agent pi --file <id> --json
 hof launch --runner bb --opt env=worktree --opt mode=root --opt provider=codex --file <id> --json
 hof launch --runner manual --file <id> --json
 

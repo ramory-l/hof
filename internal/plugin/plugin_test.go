@@ -710,3 +710,210 @@ esac
 		t.Errorf("expected fallback report file to exist: %v", err)
 	}
 }
+
+func TestRexPluginSplitPlacement(t *testing.T) {
+	root := repoRoot(t)
+	pluginsDir := t.TempDir()
+	storeDir := t.TempDir()
+	targetDir := t.TempDir()
+	fakeBinDir := t.TempDir()
+	argsLog := filepath.Join(t.TempDir(), "rex-args.log")
+
+	writeFakeBin(t, fakeBinDir, "pi", `echo "pi $@"`)
+	writeFakeBin(t, fakeBinDir, "rex", `
+printf '%s\n' "$*" >> "`+argsLog+`"
+case "$1" in
+  whoami) echo '{"rex_version":"1.0.2","session_id":"session:main"}' ;;
+  ls) echo '{"sessions":[{"session_id":"session:main","label":"Main"}]}' ;;
+  new) echo '{"session_id":"session:new","window_id":"window:new"}' ;;
+  window) echo '{"window_id":"window:tab","block_ids":["block:tab1"],"revision":10}' ;;
+  split) echo '{"anchor_id":"block:parent","block_ids":["block:split1"],"split_ids":["split:1"],"revision":11}' ;;
+  *) echo "unexpected rex args: $*" >&2; exit 1 ;;
+esac
+`)
+
+	t.Setenv("PATH", fakeBinDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("REX_BLOCK", "block:parent")
+	t.Setenv("BB_THREAD_ID", "")
+
+	cfg := config.Resolved{
+		DefaultRunner: "auto",
+		StoreDir:      storeDir,
+		PluginsDir:    pluginsDir,
+		Agents: map[string]config.AgentSpec{
+			"pi": {Binary: "pi", Args: []string{"--name", "{{.Title}}", "@{{.File}}", "{{.Prompt}}"}},
+		},
+	}
+
+	ctx := context.Background()
+	if _, err := Install(ctx, cfg, InstallOptions{Source: filepath.Join(root, "runners", "rex", "hof-runner-rex")}); err != nil {
+		t.Fatalf("Install(rex) error = %v", err)
+	}
+
+	// 1. Discover exposes placement option with window default and 4 split directions.
+	disc, err := Discover(ctx, cfg, targetDir)
+	if err != nil {
+		t.Fatalf("Discover() error = %v", err)
+	}
+	var rexRunner *RunnerInfo
+	for i := range disc.Runners {
+		if disc.Runners[i].ID == "rex" {
+			rexRunner = &disc.Runners[i]
+			break
+		}
+	}
+	if rexRunner == nil {
+		t.Fatalf("rex runner not found in Discover: %+v", disc.Runners)
+	}
+	var placementOpt, sessionOpt *OptionSpec
+	for i := range rexRunner.Options {
+		switch rexRunner.Options[i].Name {
+		case "placement":
+			placementOpt = &rexRunner.Options[i]
+		case "session":
+			sessionOpt = &rexRunner.Options[i]
+		}
+	}
+	if placementOpt == nil {
+		t.Fatalf("rex options missing placement: %+v", rexRunner.Options)
+	}
+	if placementOpt.Default != "window" {
+		t.Errorf("placement default = %q, want window", placementOpt.Default)
+	}
+	wantChoices := []string{"window", "right", "left", "below", "above"}
+	if !reflect.DeepEqual(placementOpt.Choices, wantChoices) {
+		t.Errorf("placement choices = %v, want %v", placementOpt.Choices, wantChoices)
+	}
+	if sessionOpt == nil || !reflect.DeepEqual(sessionOpt.Choices, []string{"Main"}) {
+		t.Errorf("session option = %+v, want choices [Main]", sessionOpt)
+	}
+
+	doc, err := store.Save(storeDir, store.SaveInput{
+		Title:     "Split task",
+		TargetDir: targetDir,
+		Body:      "# Handoff\n\nDetails.\n",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	launchRex := func(opts map[string]string, dryRun bool) (LaunchResult, error) {
+		return Launch(ctx, cfg, LaunchRequest{
+			Runner:   "rex",
+			Doc:      doc,
+			Agent:    "pi",
+			NoSkills: true,
+			DryRun:   dryRun,
+			Options:  opts,
+		})
+	}
+
+	// 2. Dry-run split inside Rex renders rex split anchored to $REX_BLOCK with env and label flags, without invoking rex split.
+	if err := os.WriteFile(argsLog, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	dryRes, err := launchRex(map[string]string{"placement": "right"}, true)
+	if err != nil {
+		t.Fatalf("Launch(rex split dry-run) error = %v", err)
+	}
+	for _, want := range []string{
+		" split ",
+		" --split right ",
+		" -b block:parent ",
+		" --cwd ",
+		" --interactive ",
+		" --keep-open ",
+		" --env HOF_HANDOFF_ID=" + doc.ID,
+		" --label 'Split task' ",
+		" --json -- ",
+	} {
+		if !strings.Contains(dryRes.Command, want) {
+			t.Errorf("dry-run split command missing %q:\n%s", want, dryRes.Command)
+		}
+	}
+	loggedAfterDry, err := os.ReadFile(argsLog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(loggedAfterDry), "split") {
+		t.Errorf("dry-run unexpectedly executed rex split:\n%s", loggedAfterDry)
+	}
+
+	// 3. Executed split launches for all 4 directions inside Rex anchor to $REX_BLOCK and parse block_ids[0] into ref.
+	for _, dir := range []string{"right", "left", "below", "above"} {
+		res, err := launchRex(map[string]string{"placement": dir}, false)
+		if err != nil {
+			t.Fatalf("Launch(rex split %s) error = %v", dir, err)
+		}
+		if !strings.Contains(res.Command, " split --split "+dir+" -b block:parent ") {
+			t.Errorf("placement=%s command = %s", dir, res.Command)
+		}
+		if !strings.Contains(res.Command, "--env HOF_HANDOFF_ID="+doc.ID) {
+			t.Errorf("placement=%s command missing HOF_HANDOFF_ID: %s", dir, res.Command)
+		}
+		if !strings.Contains(res.Command, "--label 'Split task'") {
+			t.Errorf("placement=%s command missing --label: %s", dir, res.Command)
+		}
+		if res.Ref != "block:split1" {
+			t.Errorf("placement=%s ref = %q, want block:split1", dir, res.Ref)
+		}
+		if res.Meta == nil || res.Meta["anchor_id"] != "block:parent" {
+			t.Errorf("placement=%s meta = %+v, want anchor_id=block:parent", dir, res.Meta)
+		}
+	}
+
+	// 4. Explicit placement=window inside Rex preserves `rex window new`.
+	winRes, err := launchRex(map[string]string{"placement": "window"}, false)
+	if err != nil {
+		t.Fatalf("Launch(rex window) error = %v", err)
+	}
+	if !strings.Contains(winRes.Command, " window new ") || winRes.Ref != "window:tab" {
+		t.Errorf("placement=window res = %+v", winRes)
+	}
+
+	// 5. Explicit session with split inside Rex passes -s <session> and omits -b $REX_BLOCK.
+	sessSplitRes, err := launchRex(map[string]string{"placement": "below", "session": "Main"}, false)
+	if err != nil {
+		t.Fatalf("Launch(rex split with session) error = %v", err)
+	}
+	if !strings.Contains(sessSplitRes.Command, " split --split below -s Main ") {
+		t.Errorf("session split command = %s", sessSplitRes.Command)
+	}
+	if strings.Contains(sessSplitRes.Command, " -b ") {
+		t.Errorf("session split command should not pass -b when session is explicit: %s", sessSplitRes.Command)
+	}
+	if sessSplitRes.Session != "Main" || sessSplitRes.Ref != "block:split1" {
+		t.Errorf("session split res = %+v", sessSplitRes)
+	}
+
+	// 6. Outside Rex with explicit session succeeds using -s <session>.
+	t.Setenv("REX_BLOCK", "")
+	outsideSessRes, err := launchRex(map[string]string{"placement": "left", "session": "Main"}, false)
+	if err != nil {
+		t.Fatalf("Launch(rex split outside rex with session) error = %v", err)
+	}
+	if !strings.Contains(outsideSessRes.Command, " split --split left -s Main ") {
+		t.Errorf("outside-rex session split command = %s", outsideSessRes.Command)
+	}
+
+	// 7. Outside Rex with split placement and no session fails cleanly.
+	_, err = launchRex(map[string]string{"placement": "right"}, false)
+	if err == nil || !strings.Contains(err.Error(), "REX_BLOCK") || !strings.Contains(err.Error(), "session") {
+		t.Fatalf("expected clear outside-Rex split validation error, got %v", err)
+	}
+
+	// 8. Outside Rex with placement=window and no session still falls back to `rex new`.
+	outsideWinRes, err := launchRex(map[string]string{"placement": "window"}, false)
+	if err != nil {
+		t.Fatalf("Launch(rex window outside rex) error = %v", err)
+	}
+	if !strings.Contains(outsideWinRes.Command, " new ") || outsideWinRes.Session != "session:new" {
+		t.Errorf("outside-rex window res = %+v", outsideWinRes)
+	}
+
+	// 9. Unknown placement fails cleanly with valid choices listed.
+	_, err = launchRex(map[string]string{"placement": "diagonal"}, false)
+	if err == nil || !strings.Contains(err.Error(), "invalid placement") || !strings.Contains(err.Error(), "window") {
+		t.Fatalf("expected invalid placement error, got %v", err)
+	}
+}
